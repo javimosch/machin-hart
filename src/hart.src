@@ -2709,9 +2709,30 @@ func render_page_jsx(jsx, title, data, id, base, read_key, visibility, no_chrome
 }
 
 // serve a same-origin runtime asset (react/react-dom/babel) from disk. Path-safe (no traversal).
+// Runtime asset cache — react/react-dom/babel are read ONCE at serve start on the
+// main goroutine's arena, so the strings survive every request arena. Before this,
+// every JSX page view re-read babel.js (~2.4 MB) off disk into a request arena —
+// harmless singly, but a burst of concurrent JSX hits piled hundreds of MB of
+// transient allocations into RSS (the dk1 723 MB MemoryPeak shape).
+var g_rt_react = ""
+var g_rt_reactdom = ""
+var g_rt_babel = ""
+
+// runtime_prime — call from run_hart_server (main goroutine) before serve_on.
+func runtime_prime() {
+    d := runtime_dir()
+    g_rt_react = read_file(d + "/react.js")
+    g_rt_reactdom = read_file(d + "/react-dom.js")
+    g_rt_babel = read_file(d + "/babel.js")
+}
+
 func serve_runtime(fname) (res) {
     if index(fname, "..") >= 0 || index(fname, "/") >= 0 || index(fname, "\\") >= 0 { return response("400 Bad Request", "text/plain", "bad path") }
-    body := read_file(runtime_dir() + "/" + fname)
+    body := ""
+    if fname == "react.js" { body = g_rt_react }
+    if fname == "react-dom.js" { body = g_rt_reactdom }
+    if fname == "babel.js" { body = g_rt_babel }
+    if body == "" { body = read_file(runtime_dir() + "/" + fname) }
     if body == "" { return response("404 Not Found", "text/plain; charset=utf-8", "runtime asset not found — deploy the hart runtime dir") }
     r := response("200 OK", "application/javascript; charset=utf-8", body)
     r = with_header(r, "Cache-Control", "public, max-age=31536000, immutable")
@@ -3932,17 +3953,17 @@ func domain_gc_loop() {
         // Same reasoning as refresh_loop. cfg() reads g_cfg, which is populated
         // once at startup on the MAIN arena, so the string it returns outlives
         // this block; the sleep stays outside so the arena is not held open
-        // across it.
-        interval_s := parse_duration(cfg("HART_DOMAIN_GC_INTERVAL"))
-        if interval_s > 0 {
-            sleep(interval_s * 1000)
-            arena {
+        // across it. interval_s is a plain int, so assigning it inside the arena
+        // is safe — it escapes as a value, not an arena pointer.
+        interval_s := 0
+        arena {
+            interval_s = parse_duration(cfg("HART_DOMAIN_GC_INTERVAL"))
+            if interval_s > 0 {
                 db := opendb()
                 if db != 0 { run_domain_gc(db); sqlite_close(db) }
             }
-        } else {
-            sleep(60000)   // check again in a minute in case the operator enables it
         }
+        if interval_s > 0 { sleep(interval_s * 1000) } else { sleep(60000) }
     }
 }
 
@@ -4043,6 +4064,7 @@ func run_hart_server(host, port) {
     is_loopback := 0
     if host == "127.0.0.1" || host == "localhost" || host == "::1" { is_loopback = 1 }
     say("{\"ok\":true,\"serving\":\"hart\",\"host\":\"" + host + "\",\"port\":" + str(port) + ",\"loopback\":" + str(is_loopback) + ",\"routes\":[\"POST /v1/publish\",\"GET /a/<id>[/latest|/v<n>]\",\"GET /v1/artifacts\",\"GET /v1/skills/<owner>\"]}")
+    runtime_prime()
     go refresh_loop()
     go domain_gc_loop()
     serve_on(host, port, func(req) { return hart_route(req) })
