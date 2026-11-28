@@ -472,6 +472,27 @@ has "memory: related finds dash" "$R" 'memo/dash'
 R=$(./hart publish "$P" --owner memo --artifact orphan --parent memo/nope >/dev/null 2>&1)
 eq "memory: invalid parent rejected" "$?" "80"
 
+echo "== daemon lifecycle (no HTTP shutdown route) =="
+# loopback is what a reverse-proxied instance runs on: an anonymous POST must not stop it
+eq "POST /_shutdown is not a route" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/_shutdown")" "404"
+eq "daemon survives it" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/_health")" "200"
+DPORT=$((20000 + RANDOM % 20000)); mkdir -p "$TMP/dhome"
+dm() { HOME="$TMP/dhome" HART_DB="$TMP/daemon.db" ./hart daemon "$@" --port "$DPORT" 2>&1; }
+has "daemon start" "$(dm start)" '"daemon":"started"'
+has "daemon start is idempotent" "$(dm start)" 'already_running'
+has "daemon stop" "$(dm stop)" '"daemon":"stopped"'
+has "daemon stop is idempotent" "$(dm stop)" 'already_stopped'
+# a foreground serve has no pid file; stale content must never get another process signalled
+HOME="$TMP/dhome" HART_DB="$TMP/daemon.db" ./hart serve "$DPORT" >"$TMP/fg.log" 2>&1 &
+FG=$!
+curl -s --retry 20 --retry-delay 1 --retry-connrefused "http://127.0.0.1:$DPORT/_health" >/dev/null
+sleep 30 & BYSTANDER=$!
+echo "$BYSTANDER" > "$TMP/dhome/.hart/hart-$DPORT.pid" 2>/dev/null || { mkdir -p "$TMP/dhome/.hart"; echo "$BYSTANDER" > "$TMP/dhome/.hart/hart-$DPORT.pid"; }
+has "daemon stop refuses a server it did not start" "$(dm stop)" 'was not started by'
+eq "stale pid is not signalled" "$(kill -0 "$BYSTANDER" 2>/dev/null && echo alive)" "alive"
+eq "foreground server still up" "$(kill -0 "$FG" 2>/dev/null && echo alive)" "alive"
+kill "$FG" "$BYSTANDER" 2>/dev/null
+
 echo "== skill catalog =="
 SKILL="$TMP/skill.html"
 printf '<!doctype html><html><head><meta name="title" content="Skill Title"><meta name="description" content="A skill catalog entry."><meta name="keywords" content="skill, agent, catalog"></head><body><h1>skill</h1></body></html>' > "$SKILL"
