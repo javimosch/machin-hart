@@ -492,6 +492,42 @@ has "daemon stop refuses a server it did not start" "$(dm stop)" 'was not starte
 eq "stale pid is not signalled" "$(kill -0 "$BYSTANDER" 2>/dev/null && echo alive)" "alive"
 eq "foreground server still up" "$(kill -0 "$FG" 2>/dev/null && echo alive)" "alive"
 kill "$FG" "$BYSTANDER" 2>/dev/null
+wait "$FG" "$BYSTANDER" 2>/dev/null
+
+echo "== daemon verification (cli-daemon-spec 2.0) =="
+dmc() { HOME="$TMP/dhome" HART_DB="$TMP/daemon.db" ./hart daemon "$@" --port "$DPORT" >"$TMP/dm.out" 2>&1; echo $?; }
+PIDF="$TMP/dhome/.hart/hart-$DPORT.pid"
+rm -f "$PIDF"
+eq "start exits 0" "$(dmc start)" "0"
+eq "pid file dir is private" "$(stat -c %a "$TMP/dhome/.hart")" "700"
+HPID=$(cat "$PIDF")
+has "record matches health pid" "$(curl -s "http://127.0.0.1:$DPORT/_health")" "\"pid\":$HPID"
+kill -STOP "$HPID"
+eq "hung daemon: stop exits 110" "$(dmc stop)" "110"
+eq "hung daemon: record kept" "$(cat "$PIDF" 2>/dev/null)" "$HPID"
+eq "hung daemon: start exits 100" "$(dmc start)" "100"
+eq "hung daemon: failed start keeps record" "$(cat "$PIDF" 2>/dev/null)" "$HPID"
+kill -CONT "$HPID"
+eq "resumed daemon stops" "$(dmc stop)" "0"
+eq "record removed after stop" "$([ -e "$PIDF" ] && echo present || echo gone)" "gone"
+eq "stop on another machine refused" "$(dmc stop --host 192.0.2.1)" "110"
+# something else holds the port
+python3 -m http.server "$DPORT" --bind 127.0.0.1 --directory "$TMP/dhome" >/dev/null 2>&1 &
+OTHER=$!
+curl -s --retry 20 --retry-delay 1 --retry-connrefused "http://127.0.0.1:$DPORT/" >/dev/null
+eq "foreign listener: start exits 100" "$(dmc start)" "100"
+eq "foreign listener: no record written" "$([ -e "$PIDF" ] && echo present || echo gone)" "gone"
+eq "foreign listener: stop exits 110" "$(dmc stop)" "110"
+eq "foreign listener left alone" "$(kill -0 "$OTHER" 2>/dev/null && echo alive)" "alive"
+kill "$OTHER"; wait "$OTHER" 2>/dev/null
+# a live recorded pid with nothing listening is unverifiable, not "stopped"
+sleep 30 & BYSTANDER=$!
+echo "$BYSTANDER" > "$PIDF"
+eq "live unverified record: stop exits 110" "$(dmc stop)" "110"
+eq "live unverified record: not signalled" "$(kill -0 "$BYSTANDER" 2>/dev/null && echo alive)" "alive"
+kill "$BYSTANDER"; wait "$BYSTANDER" 2>/dev/null
+eq "stale record: already_stopped" "$(dmc stop)" "0"
+eq "stale record removed" "$([ -e "$PIDF" ] && echo present || echo gone)" "gone"
 
 echo "== skill catalog =="
 SKILL="$TMP/skill.html"
