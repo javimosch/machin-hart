@@ -472,6 +472,27 @@ has "memory: related finds dash" "$R" 'memo/dash'
 R=$(./hart publish "$P" --owner memo --artifact orphan --parent memo/nope >/dev/null 2>&1)
 eq "memory: invalid parent rejected" "$?" "80"
 
+echo "== locked instance: operational reads need the publish token =="
+LPORT=$((20000 + RANDOM % 20000)); LURL="http://127.0.0.1:$LPORT"
+HART_DB="$TMP/locked.db" HART_TOKEN=locktok HART_ADMIN_TOKEN= ./hart serve "$LPORT" >"$TMP/locked.log" 2>&1 &
+LSRV=$!
+curl -s --retry 20 --retry-delay 1 --retry-connrefused "$LURL/_health" >/dev/null
+LAUTH="authorization: Bearer locktok"
+echo '<h1>locked</h1>' > "$TMP/locked.html"
+curl -s -o /dev/null -X POST "$LURL/v1/publish?owner=lk&artifact=a" -H "$LAUTH" -H 'content-type: text/html' --data-binary @"$TMP/locked.html"
+curl -s -o /dev/null -X POST "$LURL/v1/refresh?id=lk/a&every=3600" -H "$LAUTH" -H 'content-type: text/plain' --data-binary 'https://example.invalid/x?key=CANARY'
+for path in '/v1/refresh?id=lk/a' '/v1/artifacts/lk/a/stats' '/v1/stale?owner=lk'; do
+  eq "no token: 401 $path" "$(curl -s -o "$TMP/lk.out" -w '%{http_code}' "$LURL$path")" "401"
+  eq "no token: nothing leaked $path" "$(grep -c CANARY "$TMP/lk.out")" "0"
+  eq "token: 200 $path" "$(curl -s -o /dev/null -w '%{http_code}' -H "$LAUTH" "$LURL$path")" "200"
+done
+lcli() { HOME="$TMP/lkhome" HART_URL="$LURL" HART_TOKEN=locktok HART_ADMIN_TOKEN= ./hart "$@" 2>&1; }
+mkdir -p "$TMP/lkhome"
+has "CLI stats sends the publish token" "$(lcli stats lk/a)" '"ok":true'
+has "CLI stale sends the publish token" "$(lcli stale --owner lk)" '"ok":true'
+has "CLI refresh show sends the publish token" "$(lcli refresh lk/a)" '"ok":true'
+kill "$LSRV"; wait "$LSRV" 2>/dev/null
+
 echo "== daemon lifecycle (no HTTP shutdown route) =="
 # loopback is what a reverse-proxied instance runs on: an anonymous POST must not stop it
 eq "POST /_shutdown is not a route" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/_shutdown")" "404"

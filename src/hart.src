@@ -2128,6 +2128,7 @@ func stats_authorized(db, owner, req) (ok) {
 // (last publish + last data push), and top inbound referrers. Gated to the owner (owner-key) or an
 // admin; open for an unclaimed owner. View counts are server-side (CSP blocks client beacons).
 func h_stats(db, req, id) (res) {
+    if check_token(req) == 0 { sqlite_close(db); return response("401 Unauthorized", "application/json", "{\"ok\":false,\"error\":\"token required\"}") }
     arows := sqlite_query(db, "SELECT id, owner, latest, visibility, updated, data_updated, fresh_ttl FROM artifacts WHERE id = ?", []string{id})
     ars := parse(arows, []StatArt{})
     if len(ars) == 0 { sqlite_close(db); return response("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"not found\"}") }
@@ -2181,6 +2182,7 @@ func h_fresh(req) (res) {
 // owner-scoped is open (unclaimed) or owner-key gated. hart emits the signal; the agent alerts.
 func h_stale(req) (res) {
     db := opendb()
+    if check_token(req) == 0 { sqlite_close(db); return response("401 Unauthorized", "application/json", "{\"ok\":false,\"error\":\"token required\"}") }
     raw_owner := query(req, "owner")
     owner := slugify(raw_owner)
     if reject_bad_slug(raw_owner) == 1 { sqlite_close(db); return response("400 Bad Request", "application/json", invalid_owner_json()) }
@@ -3170,7 +3172,7 @@ func guide_md(base, authline) (g) {
     g = g + "```sh\nexport HART_URL=" + base + "\n# publish a finished, self-contained page:\nhart publish page.html --owner you --artifact my-page\n# -> {\"url\":\"" + base + "/a/you/my-page\", ...}\n```\n\n"
     g = g + "No `hart` binary? Every write is just an HTTP POST — you can curl it:\n\n"
     g = g + "```sh\ncurl -X POST '" + base + "/v1/publish?owner=you&artifact=my-page' \\\n  -H 'content-type: text/html' --data-binary @page.html\n\n# or one JSON call — any publish param may be a JSON field:\ncurl -X POST '" + base + "/v1/publish' -H 'content-type: application/json' \\\n  -d '{\"owner\":\"you\",\"artifact\":\"my-page\",\"html\":\"<!doctype html>...\"}'\n\n# or a form body — html carries the page, other fields behave like query params:\ncurl -X POST '" + base + "/v1/publish' --data-urlencode owner=you --data-urlencode artifact=my-page \\\n  --data-urlencode csp_mode=custom --data-urlencode 'csp_policy=default-src 'none'' \\\n  --data-urlencode html@page.html\n```\n\nThe body must be the page itself (raw HTML containing `<`, a JSON envelope, or a urlencoded form with an `html`/`content`/`body` field). Bodies that are neither — bare params, `{}` — are rejected 422. `format=jsx` payloads and `force=1` are exempt.\n\n"
-    g = g + "## Self-host in 30s\n\n```sh\ngit clone https://github.com/javimosch/machin-hart && cd machin-hart\n./runtime/fetch.sh          # seed the JSX runtime (react/babel)\n./build.sh                  # needs `machin` on PATH -> ./hart\n./hart serve 8799 &         # free/open by default\n```\nGate publishing with `HART_TOKEN=<secret>`; expose publicly behind any reverse proxy and set `HART_PUBLIC=https://your.domain`.\n\n"
+    g = g + "## Self-host in 30s\n\n```sh\ngit clone https://github.com/javimosch/machin-hart && cd machin-hart\n./runtime/fetch.sh          # seed the JSX runtime (react/babel)\n./build.sh                  # needs `machin` on PATH -> ./hart\n./hart serve 8799 &         # free/open by default\n```\nFor a private instance set `HART_TOKEN=<secret>` (gates publishing and management, not reading by link; details in /byok.md); expose publicly behind any reverse proxy and set `HART_PUBLIC=https://your.domain`.\n\n"
     g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
     g = g + "## Versioning\n\nRe-publishing the same `--owner/--artifact` appends a version; `latest` tracks newest, old versions are immutably pinned.\n- `" + base + "/a/<owner>/<artifact>` or `/latest` -> newest\n- `.../v<n>` -> a pinned version\n- `hart rollback <id> <v>` re-points latest (non-destructive)\n\n"
     g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n"
@@ -3291,7 +3293,7 @@ func llms_txt(base, authline) (t) {
 
 func auth_line() (s) {
     s = "**free/open** — no token needed to publish"
-    if cfg("HART_TOKEN") != "" { s = "publishing requires a token (operator-configured `HART_TOKEN`)" }
+    if cfg("HART_TOKEN") != "" { s = "publishing and management require a token (`HART_TOKEN`; run `hart login <token>`, and ask your human for it rather than publishing elsewhere). This does not make pages private to read: unlisted and public pages open by link and public ones are listed; use `--visibility private --read-key` for sensitive pages" }
 }
 
 func serve_guide(req) (res) {
@@ -3576,6 +3578,7 @@ func h_refresh_set(req) (res) {
 // GET /v1/refresh?id=  — the refresh config + last run status for one artifact.
 func h_refresh_get(req) (res) {
     db := opendb()
+    if check_token(req) == 0 { sqlite_close(db); return response("401 Unauthorized", "application/json", "{\"ok\":false,\"error\":\"token required\"}") }
     id := query(req, "id")
     if id == "" { sqlite_close(db); return response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"need ?id=\"}") }
     if valid_id(id) == 0 { sqlite_close(db); return response("400 Bad Request", "application/json", invalid_id_json()) }
@@ -4550,7 +4553,7 @@ func typed_die(code, err_type, msg) {
 // hart skill — print a drop-in agent SKILL.md (self-install: `hart skill > ~/.claude/skills/hart/SKILL.md`).
 func cmd_skill() {
     al := "**free/open** — no token needed to publish"
-    if cfg("HART_TOKEN") != "" { al = "publishing requires a token (set via `hart login <token>`)" }
+    if cfg("HART_TOKEN") != "" { al = "publishing and management require a token (`HART_TOKEN`; run `hart login <token>`, and ask your human for it rather than publishing elsewhere). This does not make pages private to read: unlisted and public pages open by link and public ones are listed; use `--visibility private --read-key` for sensitive pages" }
     say(skill_md(hart_url(), al))
 }
 
@@ -4560,7 +4563,7 @@ func cmd_stats(a) {
     if len(a) < 3 { die(80, "usage: hart stats <id>  (views, last view, freshness, referrers)") }
     require_valid_id(a[2])
     h := []string{}
-    at := admin_token()
+    at := operator_bearer()
     if at != "" { h = append(h, "authorization: Bearer " + at) }
     owner := substr(a[2], 0, index(a[2], "/"))
     ok := owner_key_of(a, owner)
@@ -4829,7 +4832,7 @@ func cmd_stale(a) {
     ot := flagv(a, "--older-than", "")
     if ot != "" { url = url + "&older_than=" + str(parse_duration(ot)) }
     h := []string{}
-    at := admin_token()
+    at := operator_bearer()
     if at != "" { h = append(h, "authorization: Bearer " + at) }
     ok := owner_key_of(a, owner)
     if ok != "" { h = append(h, "x-hart-owner-key: " + ok) }
@@ -5208,6 +5211,13 @@ func auth_headers_cli(a, ctx) (h) {
     if mk != "" { h = append(h, "x-hart-member-key: " + mk) }
 }
 
+// operator_bearer — the admin token when configured, else the publish token. Both pass the
+// publish gate; for owner-scoped reads the admin one additionally sees claimed namespaces.
+func operator_bearer() (t) {
+    t = admin_token()
+    if t == "" { t = client_token() }
+}
+
 // owner_key_of — --owner-key on the command overrides the per-owner key (HART_OWNER_KEY_<owner>)
 // and the generic HART_OWNER_KEY. The per-owner form lives in the same flat .hart.env / ~/.hart/config.
 func owner_key_of(a, owner) (k) {
@@ -5431,7 +5441,9 @@ func mcp_tools_call(line, id) {
         if sid == "" { mcp_content(id, "hart_stats: 'id' is required", 1); return }
         if valid_id(sid) == 0 { mcp_content(id, "hart_stats: invalid id — use owner/artifact (lowercase alnum and hyphens, no ..)", 1); return }
         h := []string{}
-        if atok != "" { h = append(h, "authorization: Bearer " + atok) }
+        bt := atok
+        if bt == "" { bt = client_token() }
+        if bt != "" { h = append(h, "authorization: Bearer " + bt) }
         mcp_owner := ""
         if valid_id(sid) == 1 { mcp_owner = substr(sid, 0, index(sid, "/")) }
         mcp_ok := owner_key_for(mcp_owner)
@@ -5448,7 +5460,9 @@ func mcp_tools_call(line, id) {
         }
         ot := json_field(line, ap + "older_than", ""); if ot != "" { url = url + "&older_than=" + str(parse_duration(ot)) }
         h := []string{}
-        if atok != "" { h = append(h, "authorization: Bearer " + atok) }
+        bt := atok
+        if bt == "" { bt = client_token() }
+        if bt != "" { h = append(h, "authorization: Bearer " + bt) }
         mcp_ok := owner_key_for(slugify(ow))
         if mcp_ok != "" { h = append(h, "x-hart-owner-key: " + mcp_ok) }
         mcp_http(id, "GET", url, h, "")
