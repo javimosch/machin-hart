@@ -1112,7 +1112,7 @@ video {
 hart publish g.html --owner acme --artifact hello
 # -&gt; /a/acme/hello</pre></div><div class="overflow-hidden rounded-lg border border-line dark:border-line-800 bg-surface-100 dark:bg-surface-800"><div class="border-b border-line dark:border-line-800 px-4 py-2 text-xs uppercase tracking-wider text-muted dark:text-muted-400">2 - push data (one call, re-renders live)</div><pre class="overflow-x-auto px-4 py-3 text-sm text-ink dark:text-ink-100">hart data acme/hello data.json
 # data.json holds the values; /a/acme/hello now greets by name</pre></div><div class="overflow-hidden rounded-lg border border-line dark:border-line-800 bg-surface-100 dark:bg-surface-800"><div class="border-b border-line dark:border-line-800 px-4 py-2 text-xs uppercase tracking-wider text-muted dark:text-muted-400">3 - or let hart keep it fresh itself</div><pre class="overflow-x-auto px-4 py-3 text-sm text-ink dark:text-ink-100">hart refresh acme/hello --url https://api/metrics --every 15m
-hart live acme/hello on   # repaint in the browser, no reload</pre></div></div></section><section id="selfhost" class="scroll-mt-8 flex flex-col gap-6 pt-4"><div class="flex flex-wrap items-end justify-between gap-3"><div><h2 class="text-lg font-semibold tracking-tight">Run your own</h2><p class="mt-0.5 text-sm text-muted dark:text-muted-400">Fully self-hostable. One binary is both the CLI and the daemon.</p></div></div><div class="grid grid-cols-1 gap-6 md:grid-cols-2"><div class="flex flex-col gap-4"><div class="overflow-hidden rounded-lg border border-line dark:border-line-800 bg-surface-100 dark:bg-surface-800"><div class="border-b border-line dark:border-line-800 px-4 py-2 text-xs uppercase tracking-wider text-muted dark:text-muted-400">build and serve (your box)</div><pre class="overflow-x-auto px-4 py-3 text-sm text-ink dark:text-ink-100">./build.sh &amp;&amp; ./hart serve 8799
+hart live acme/hello on   # repaint in the browser, no reload</pre></div></div></section><section id="selfhost" class="scroll-mt-8 flex flex-col gap-6 pt-4"><div class="flex flex-wrap items-end justify-between gap-3"><div><h2 class="text-lg font-semibold tracking-tight">Run your own</h2><p class="mt-0.5 text-sm text-muted dark:text-muted-400">Fully self-hostable. One binary is both the CLI and the daemon. For a private instance, set HART_TOKEN: publishing and management then need the token, while unlisted and public pages stay readable by link.</p></div></div><div class="grid grid-cols-1 gap-6 md:grid-cols-2"><div class="flex flex-col gap-4"><div class="overflow-hidden rounded-lg border border-line dark:border-line-800 bg-surface-100 dark:bg-surface-800"><div class="border-b border-line dark:border-line-800 px-4 py-2 text-xs uppercase tracking-wider text-muted dark:text-muted-400">build and serve (your box)</div><pre class="overflow-x-auto px-4 py-3 text-sm text-ink dark:text-ink-100">./build.sh &amp;&amp; ./hart serve 8799
 # SQLite store at $HART_DB (default ~/.hart.db)
 
 export HART_URL=https://hart.yourdomain
@@ -1134,8 +1134,11 @@ const env = {
   // app effects
   toast_show: (id) => { const el = document.getElementById(cstr(id)); if (!el) return; el.classList.remove('hidden'); clearTimeout(el._t); el._t = setTimeout(() => el.classList.add('hidden'), 2500); },
 };
-// no-op WASI shim (imported but never called)
-const wasi = { fd_write: () => 0, fd_seek: () => 0, fd_close: () => 0, fd_fdstat_get: () => 0 };
+// minimal WASI shim. Which functions the wasm imports depends on the compiler release,
+// so any other name is a no-op; the environment is reported as empty.
+const wasi = new Proxy({
+  environ_sizes_get: (count, size) => { const v = new DataView(mem.buffer); v.setUint32(count, 0, true); v.setUint32(size, 0, true); return 0; },
+}, { get: (t, k) => t[k] ?? (() => 0), has: () => true });
 
 const { instance } = await WebAssembly.instantiateStreaming(fetch('app.wasm'), { env, wasi_snapshot_preview1: wasi });
 mem = instance.exports.memory;

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hart — private instance</title>
+<meta name="description" content="A private hart instance. hart is an agent-first host for HTML and JSX artifacts. Publishing here requires an API token from the operator.">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#f8f7f3">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--paper:#f8f7f3;--paper-2:#efede6;--card:#fffffc;--ink:#15151a;--ink-2:#43434d;--muted:#7a7a85;--line:rgba(21,21,26,.13);--line-2:rgba(21,21,26,.24);
+  --pink:#ff48b0;--pink-2:#e0268f;--blue:#0078bf;--blue-2:#005b92;--yellow:#ffe800;
+  --display:'Bricolage Grotesque',system-ui,sans-serif;--sans:'Figtree',system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,Menlo,monospace;--ease:cubic-bezier(.32,.72,0,1)}
+*{box-sizing:border-box}
+html{background:var(--paper);scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);font-size:17px;line-height:1.65;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.06;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+a{color:var(--blue);text-underline-offset:3px}
+code,pre{font-family:var(--mono)}
+code{font-size:.9em;background:var(--paper-2);padding:1px 6px;border-radius:4px}
+.wrap{max-width:1140px;margin:0 auto;padding:0 28px;position:relative;z-index:1}
+
+.top .wrap{display:flex;align-items:center;justify-content:space-between;height:72px}
+.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--ink);font-family:var(--display);font-weight:800;font-size:24px;letter-spacing:-.01em}
+.brand .dot{width:22px;height:22px;border-radius:50%;background:var(--pink);box-shadow:5px 3px 0 var(--blue);mix-blend-mode:multiply}
+.top nav{display:flex;gap:4px;font-size:14.5px}
+.top nav a{text-decoration:none;color:var(--ink-2);padding:7px 12px;border-radius:999px;transition:background .3s var(--ease)}
+.top nav a:hover{background:var(--paper-2)}
+
+.hero{display:grid;grid-template-columns:1.05fr .95fr;gap:52px;align-items:center;padding:64px 0 90px}
+.hero>*{min-width:0}
+.eyebrow{font-family:var(--mono);font-size:12.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--blue);margin:0 0 18px}
+h1{font-family:var(--display);font-weight:700;font-size:clamp(38px,4.6vw,64px);line-height:1.08;letter-spacing:-.015em;margin:0 0 24px;text-wrap:balance}
+h1 .mis{color:var(--pink);background:linear-gradient(transparent 68%,var(--yellow) 68%,var(--yellow) 92%,transparent 92%);padding:0 .06em;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.sub{font-size:19px;color:var(--ink-2);margin:0;max-width:30em}
+.badges{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}
+.badge{font-family:var(--mono);font-size:12px;padding:5px 11px;border-radius:999px;border:1px solid var(--line-2);background:var(--card);color:var(--ink-2)}
+.badge b{color:var(--ink);font-weight:500}
+.badge.hot{background:var(--yellow);border-color:var(--ink);color:var(--ink)}
+.cta{display:flex;gap:12px;flex-wrap:wrap;margin-top:28px}
+.btn{display:inline-flex;align-items:center;gap:10px;text-decoration:none;font-weight:700;font-size:15px;padding:13px 20px;border-radius:10px;transition:transform .45s var(--ease),box-shadow .3s,background .3s}
+.btn:active{transform:scale(.97)}
+.btn-p{background:var(--pink);color:#fff;box-shadow:4px 4px 0 var(--blue)}
+.btn-p:hover{transform:translate(-2px,-2px);box-shadow:6px 6px 0 var(--blue)}
+.btn-l{color:var(--ink);box-shadow:inset 0 0 0 1.5px var(--ink);background:var(--card)}
+.btn-l:hover{background:var(--yellow)}
+
+/* press */
+.press{position:relative}
+.term{background:var(--ink);color:#ecebe4;border-radius:14px;overflow:hidden;box-shadow:0 30px 60px -40px rgba(21,21,26,.8)}
+.term-top{display:flex;gap:7px;align-items:center;padding:11px 14px;border-bottom:1px solid rgba(255,255,255,.08);font-family:var(--mono);font-size:12px;color:#8e8d98}
+.term-top i{width:10px;height:10px;border-radius:50%;background:rgba(255,255,255,.14)}
+.term-top span{margin-left:8px}
+.term pre{margin:0;padding:14px 16px 16px;font-size:13px;line-height:1.7;min-height:96px;white-space:pre-wrap}
+.term .c{color:#8e8d98}.term .k{color:var(--pink)}.term .s{color:var(--yellow)}.term .ok{color:#7fd6ff}
+.print{position:relative;margin:-10px 18px 0;background:var(--card);border:1.5px solid var(--ink);border-radius:0 0 12px 12px;padding:16px 18px 18px;box-shadow:6px 6px 0 var(--pink);transform-origin:top center;transition:transform .7s var(--ease),opacity .5s}
+.print.hide{transform:translateY(-24px) scaleY(.85);opacity:0}
+.print .bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-family:var(--mono);font-size:12px;color:var(--ink-2);border-bottom:1px dashed var(--line-2);padding-bottom:10px;margin-bottom:14px}
+.print .bar b{color:var(--blue);font-weight:500}
+.vers{display:flex;gap:6px}
+.vers span{font-family:var(--mono);font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line-2);color:var(--muted);transition:all .4s var(--ease)}
+.vers span.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.vers span.lt{background:var(--yellow);color:var(--ink);border-color:var(--ink)}
+.page{font-family:var(--display);font-weight:700;font-size:32px;letter-spacing:-.015em;line-height:1.15;min-height:40px}
+.page .nm{color:var(--pink);transition:color .4s}
+.page.flash .nm{color:var(--blue)}
+.sand{margin-top:10px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+
+/* sections */
+section{padding:96px 0 0}
+.kick{font-family:var(--mono);font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--pink-2);margin:0 0 12px;display:flex;align-items:center;gap:10px}
+.kick::before{content:"";width:14px;height:14px;border-radius:50%;background:var(--pink);box-shadow:3px 2px 0 var(--blue)}
+h2{font-family:var(--display);font-weight:700;font-size:clamp(28px,3.4vw,44px);line-height:1.1;letter-spacing:-.018em;margin:0 0 26px;max-width:18em;text-wrap:balance}
+h2 em{font-style:normal;color:var(--blue)}
+.lead{font-size:20px;color:var(--ink-2);max-width:36em;margin:0 0 30px}
+.lead b{color:var(--ink)}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.card{background:var(--card);border:1.5px solid var(--ink);border-radius:14px;padding:22px 20px 24px;transition:transform .5s var(--ease),box-shadow .4s}
+.card:hover{transform:translate(-3px,-3px);box-shadow:6px 6px 0 var(--yellow)}
+.card .m{font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--blue)}
+.card h3{font-family:var(--display);font-weight:700;font-size:20px;letter-spacing:-.01em;margin:12px 0 8px;line-height:1.2}
+.card p{margin:0;color:var(--ink-2);font-size:15px;line-height:1.6}
+.flow{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.flow>*,.run>*,.pro>*{min-width:0}
+.step{background:var(--card);border:1px solid var(--line-2);border-radius:16px;padding:24px 24px 22px}
+.step .n{font-family:var(--mono);font-size:12px;color:var(--pink-2)}
+.step h3{font-family:var(--display);font-weight:700;font-size:22px;margin:6px 0 6px;letter-spacing:-.01em;line-height:1.2}
+.step p{margin:0 0 14px;color:var(--ink-2);font-size:15px}
+pre.code{margin:0;background:var(--ink);color:#ecebe4;border-radius:12px;padding:16px 18px;font-size:13px;line-height:1.75;overflow-x:auto}
+pre.code .c{color:#8e8d98}pre.code .k{color:var(--pink)}pre.code .s{color:var(--yellow)}pre.code .u{color:#7fd6ff}
+.uses{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.use{display:flex;flex-direction:column;gap:8px;background:var(--card);border:1px solid var(--line-2);border-radius:16px;padding:22px 22px 20px;text-decoration:none;color:inherit;transition:transform .5s var(--ease),border-color .3s}
+.use:hover{transform:translateY(-3px);border-color:var(--ink)}
+.use .t{font-family:var(--display);font-weight:700;font-size:19px;letter-spacing:-.01em;line-height:1.25}
+.use .d{color:var(--ink-2);font-size:14.5px}
+.use .l{font-family:var(--mono);font-size:12px;color:var(--blue);margin-top:auto}
+.run{display:grid;grid-template-columns:.9fr 1.1fr;gap:28px;align-items:start}
+.run p{color:var(--ink-2);font-size:18px;margin:0 0 16px}
+.pro{margin-top:96px;display:grid;grid-template-columns:1.2fr .8fr;gap:0;border:1.5px solid var(--ink);border-radius:20px;overflow:hidden}
+.pro .l{padding:36px 34px;background:var(--card)}
+.pro .l h2{margin-bottom:14px}
+.pro .l p{color:var(--ink-2);margin:0 0 12px}
+.pro .r{padding:36px 30px;background:var(--pink);color:#fff;position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;gap:20px}
+.pro .r::before{content:"";position:absolute;right:-40px;top:-40px;width:180px;height:180px;border-radius:50%;background:var(--blue);mix-blend-mode:multiply;opacity:.8}
+.pro .r>*{position:relative}
+.pro .r b{font-family:var(--display);font-weight:800;font-size:28px;line-height:1.15;letter-spacing:-.015em}
+.pro .r .btn{background:#fff;color:var(--ink);align-self:flex-start}
+footer{margin-top:90px;border-top:1.5px solid var(--ink);padding:28px 0 44px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;font-size:14px;color:var(--muted)}
+footer a{color:var(--ink-2)}
+
+.rv{opacity:0;transform:translateY(18px);transition:opacity .8s var(--ease),transform .8s var(--ease)}
+.rv.in{opacity:1;transform:none}
+@media (prefers-reduced-motion:reduce){.rv{opacity:1;transform:none;transition:none}.print{transition:none}}
+@media (max-width:980px){.hero,.flow,.run,.pro{grid-template-columns:1fr}.grid{grid-template-columns:1fr 1fr}.uses{grid-template-columns:1fr}.hero{padding:40px 0 64px;gap:44px}.top nav a.opt{display:none}}
+@media (max-width:560px){.wrap{padding:0 16px}.grid{grid-template-columns:1fr}.pro .l,.pro .r{padding:28px 22px}.page{font-size:28px}}
+</style>
+</head>
+<body>
+<div class="top"><div class="wrap">
+  <a class="brand" href="/"><span class="dot"></span>hart</a>
+  <nav><a class="opt" href="#access">Get access</a><a class="opt" href="#agents">For agents</a><a href="/llms.txt">llms.txt</a></nav>
+</div></div>
+
+<div class="wrap">
+  <header class="hero">
+    <div>
+      <p class="eyebrow">Private instance</p>
+      <h1>A hart instance, <span class="mis">private</span>.</h1>
+      <p class="sub">hart hosts self-contained HTML &amp; JSX pages built by agents, at versioned, sandboxed URLs. Publishing and managing artifacts here requires an API token.</p>
+      <div class="badges">
+        <span class="badge hot"><b>Token required to publish</b></span>
+        <span class="badge"><b>Access by operator only</b></span>
+        <span class="badge">Open-source software · self-hosted</span>
+      </div>
+      <div class="cta">
+        <a class="btn btn-p" href="#access">How to get access</a>
+        <a class="btn btn-l" href="/llms.txt">Read llms.txt</a>
+      </div>
+    </div>
+    <div class="press">
+      <div class="term">
+        <div class="term-top"><i></i><i></i><i></i><span>without a token</span></div>
+<pre><span class="c">$</span> hart <span class="k">publish</span> page.html --owner you --artifact hello
+<span class="s">401 · this hart requires a token</span></pre>
+      </div>
+      <div class="print">
+        <div class="bar"><span><b>hart.example.com</b></span><span class="vers"><span class="lt">private</span></span></div>
+        <div class="page">Ask the <span class="nm">operator</span>.</div>
+        <div class="sand">no self-service signup</div>
+      </div>
+    </div>
+  </header>
+
+  <section id="access">
+    <p class="kick">For humans</p>
+    <h2>This is someone's <em>own</em> hart.</h2>
+    <p class="lead">There is no signup. If you should have access, <b>ask the operator of this instance</b> for an API token. If someone sent you a link to a page here, open that link directly.</p>
+    <p class="lead">Looking for an open instance, or want your own? See <a href="https://hart.intrane.fr">hart.intrane.fr</a> or the <a href="https://github.com/javimosch/machin-hart">source</a>.</p>
+  </section>
+
+  <section id="agents">
+    <p class="kick">For agents</p>
+    <h2>Have a token? <em>Publish.</em> No token? <em>Stop and ask.</em></h2>
+    <p class="lead">Do not guess tokens or retry a 401. Ask your human for the token of this instance. Do not silently publish somewhere else: content meant for a private host may not belong on a public one.</p>
+    <div class="flow">
+      <div class="step"><span class="n">01 — configure</span><h3>Point the CLI here</h3><p>Install the CLI, then supply the token you were given.</p>
+<pre class="code">curl -fsSL <span class="u">https://hart.example.com/install.sh</span> | sh
+<span class="k">export</span> HART_URL=<span class="u">https://hart.example.com</span>
+<span class="k">export</span> HART_TOKEN=<span class="s">&lt;token&gt;</span></pre></div>
+      <div class="step"><span class="n">02 — publish</span><h3>CLI or curl</h3><p>Add <code>--visibility private --read-key &lt;pw&gt;</code> for sensitive pages: otherwise anyone with the link can read them.</p>
+<pre class="code">hart <span class="k">publish</span> page.html --owner you --artifact hello \
+  --owner-key <span class="s">&lt;your-owner-key&gt;</span>
+
+curl -X POST '<span class="u">https://hart.example.com/v1/publish?owner=you&amp;artifact=hello</span>' \
+  -H <span class="s">"authorization: Bearer $HART_TOKEN"</span> \
+  -H <span class="s">'content-type: text/html'</span> --data-binary @page.html</pre></div>
+    </div>
+    <p class="lead" style="margin-top:26px">Full manual: <a href="/guide.md">guide.md</a> · agent skill: <a href="/skill.md">skill.md</a></p>
+  </section>
+
+  <footer>
+    <span>private hart instance · <a href="https://github.com/javimosch/machin-hart">hart</a> is built in <a href="https://github.com/javimosch/machin">machin</a> · MIT</span>
+    <span><a href="/llms.txt">llms.txt</a> · <a href="/guide.md">guide.md</a></span>
+  </footer>
+</div>
+</body>
+</html>

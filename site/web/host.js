@@ -16,8 +16,11 @@ const env = {
   // app effects
   toast_show: (id) => { const el = document.getElementById(cstr(id)); if (!el) return; el.classList.remove('hidden'); clearTimeout(el._t); el._t = setTimeout(() => el.classList.add('hidden'), 2500); },
 };
-// no-op WASI shim (imported but never called)
-const wasi = { fd_write: () => 0, fd_seek: () => 0, fd_close: () => 0, fd_fdstat_get: () => 0 };
+// minimal WASI shim. Which functions the wasm imports depends on the compiler release,
+// so any other name is a no-op; the environment is reported as empty.
+const wasi = new Proxy({
+  environ_sizes_get: (count, size) => { const v = new DataView(mem.buffer); v.setUint32(count, 0, true); v.setUint32(size, 0, true); return 0; },
+}, { get: (t, k) => t[k] ?? (() => 0), has: () => true });
 
 const { instance } = await WebAssembly.instantiateStreaming(fetch('app.wasm'), { env, wasi_snapshot_preview1: wasi });
 mem = instance.exports.memory;

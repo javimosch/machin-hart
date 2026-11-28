@@ -99,7 +99,10 @@ hart publish report.html --owner alice --artifact q3
 hart publish report.html --owner alice --artifact q3   # re-publish → v2, latest moves
 ```
 
-Gate publishing with `HART_TOKEN=<secret>`. Expose publicly behind any reverse proxy
+For a **private instance**, set `HART_TOKEN=<secret>`: publishing and management then need the
+token, but unlisted and public pages stay readable by anyone with the link. What is and isn't protected,
+plus a private main page to start from, is in
+[`docs/BYOK.md`](docs/BYOK.md#private-instance). Expose publicly behind any reverse proxy
 (e.g. Traefik + Cloudflare + Let's Encrypt via [hotify-cli](https://github.com/javimosch/hotify-cli))
 and set `HART_PUBLIC=https://your.domain` so returned URLs are canonical. Production hardening
 (proxy-aware IP, body caps, read timeouts) turns on automatically when `HART_PUBLIC` is set; see

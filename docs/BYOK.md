@@ -28,11 +28,44 @@ Pick the row that matches your setup — only configure what that row lists.
 
 ---
 
+## Private instance
+
+Set `HART_TOKEN` on the daemon. A **private instance** restricts who can publish and manage. **It does
+not by itself make pages private to read.**
+
+| Needs the token | Still open without it |
+|---|---|
+| Publishing and every other change to artifacts | Opening an unlisted or public page by its link, including its `data.json` and raw HTML (`/v1/artifacts/<id>/html`) |
+| Owner lists, search, skill catalog, versions, metadata, diff, lineage, labels, related | Listings of public artifacts: `/explore`, `/o/<owner>`, `/v1/public`, `/_status` (`HART_EXPLORE=0` turns off `/explore` only) |
+| Stats, stale report, refresh settings (which may hold API keys in the source URL) | `/v1/feedback`, domain availability and single-domain lookup, `/v1/license/status` |
+| The domain mapping list | The instance docs: `/`, `/llms.txt`, `/guide.md`, `/byok.md`, `/skill.md`, `/install.sh` |
+
+- **Sensitive pages:** publish with `--visibility private --read-key <pw>`. Avoid `public`, which lists them.
+- **Namespaces:** give every owner a key (`--owner-key`). The token is shared by everyone who may
+  publish. The admin token does not replace the owner key for every action (delete, for one).
+- **Main page:** point `HART_LANDING` at your own page; start from
+  [`examples/private-landing.html`](../examples/private-landing.html) and change the hostname.
+- **Behind a reverse proxy:** keep the daemon on an address only the proxy can reach (`--host`, loopback
+  by default), set `HART_PUBLIC`, and set `HART_TRUST_PROXY=1` only for a proxy you control. A loopback
+  bind is not access control once a proxy forwards to it. There is no HTTP shutdown route; stop the daemon
+  with its supervisor, or `hart daemon stop` on the same machine for one started by `hart daemon start`.
+- **Older clients:** a CLI built before the stats and stale reads required the token gets `401` from
+  `hart stats` / `hart stale` here. `install.sh` downloads the latest GitHub release, which may be older
+  than the daemon.
+
+```sh
+HART_TOKEN=<secret> HART_ADMIN_TOKEN=<other-secret> HART_COOKIE_SECRET=<third-secret> \
+HART_PUBLIC=https://hart.example.com HART_LANDING=./examples/private-landing.html \
+HART_EXPLORE=0 ./hart serve 8799
+```
+
+---
+
 ## Key map
 
 | Secret | Who sets it | Where (daemon) | Where (client / agent) | Purpose |
 |---|---|---|---|---|
-| **Publish token** | Operator | `HART_TOKEN` | `hart login <token>`, `HART_TOKEN` env, or `.hart.env` / `~/.hart/config` | Gates *all* mutating API calls when set. Unset = open publish (fine for localhost). |
+| **Publish token** | Operator | `HART_TOKEN` | `hart login <token>`, `HART_TOKEN` env, or `.hart.env` / `~/.hart/config` | Gates *all* mutating API calls and the management reads when set (see [Private instance](#private-instance)). Unset = open publish (fine for localhost). |
 | **Owner key** | Publisher (first claim) | — | `--owner-key`, `HART_OWNER_KEY` env, or `.hart.env` / `~/.hart/config` | Claims an `--owner` namespace; further writes to that owner need the key. Stored **hashed** server-side. |
 | **Read key** | Publisher | — | `--read-key` at publish, `HART_READ_KEY` env, or `.hart.env` / `~/.hart/config` | Unlocks **private** artifacts (`--visibility private`). Browsers use the unlock page + cookie; agents send `X-Hart-Read-Key`. Stored **hashed**. |
 | **Admin token** | Operator | `HART_ADMIN_TOKEN` | `hart admin login <token>`, `HART_ADMIN_TOKEN` env, or `.hart.env` / `~/.hart/config` | Cross-owner `hart admin list`, `/_fleet` dashboard, `refresh --cmd`, etc. **Separate** from `HART_TOKEN`. Unset = admin API off (403). |

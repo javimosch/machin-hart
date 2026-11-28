@@ -66,7 +66,7 @@ func app_view(unused) (h) {
         "auth", "BYOK, open-core, self-hostable",
         "safety", "strict CSP + publish-time linter"}) + "</div>"
     run = run + "</div>"
-    h = h + section("selfhost", "Run your own", "Fully self-hostable. One binary is both the CLI and the daemon.", run)
+    h = h + section("selfhost", "Run your own", "Fully self-hostable. One binary is both the CLI and the daemon. For a private instance, set HART_TOKEN: publishing and management then need the token, while unlisted and public pages stay readable by link.", run)
 
     // --- FAQ ---
     faq := ui_accordion([]string{
