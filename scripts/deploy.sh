@@ -68,7 +68,9 @@ DIR="$DIR"
 rotate() { find "\$DIR" -maxdepth 1 -name "\$1" -printf '%T@\t%p\n' 2>/dev/null | sort -rn | tail -n +\$(( \$2 + 1 )) | cut -f2- | xargs -r sudo rm -f; }
 sudo chmod +x "\$DIR/hart.new"
 if [ "$DB_BACKUP" = 1 ] && [ -f "\$DIR/hart.db" ]; then
-  sudo cp -a "\$DIR/hart.db" "\$DIR/hart.db.bak-$TS"
+  # Use SQLite's online backup API: plain cp is unsafe for a live DB and misses
+  # recent transactions once hart.db is in WAL mode.
+  sqlite3 -readonly "\$DIR/hart.db" ".timeout 30000" ".backup \$DIR/hart.db.bak-$TS"
   rotate "hart.db.bak-*" $KEEP_DB
   echo "  db snapshot: hart.db.bak-$TS"
 fi
