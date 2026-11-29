@@ -469,6 +469,10 @@ has "search: short acronym matches exact token" "$R" 'memo/bodyfind'
 case "$R" in *memo/noise*) bad "search: ma does not substring-match machin";; *) ok "search: ma does not substring-match machin";; esac
 R=$(./hart search 'ma feats' --owner memo)
 eq "search: multi-token relevance ranks best hit first" "$(echo "$R" | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["id"])' 2>/dev/null)" "memo/bodyfind"
+eq "search: multi-token strict match excludes partial hits" "$(echo "$R" | jget count)" "1"
+R=$(./hart search 'ma zzzterm' --owner memo)
+has "search: any-term fallback recalls strict misses" "$R" 'memo/bodyfind'
+has "search: fallback is labelled any" "$R" '"match_mode":"any"'
 R=$(./hart search 'MA raw list of feats!' --owner memo)
 eq "search: natural-language query ignores punctuation/stopwords" "$(echo "$R" | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["id"])' 2>/dev/null)" "memo/bodyfind"
 has "search: unicode terms preserved" "$(./hart search opération --owner memo)" 'memo/bodyfind'

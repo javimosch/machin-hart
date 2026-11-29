@@ -749,6 +749,7 @@ func search_backfill_batch(db, batch) {
         i = i + 1
     }
     if len(bs) < batch {
+        sqlite_exec(db, "DELETE FROM artifact_search WHERE rowid NOT IN (SELECT MIN(rowid) FROM artifact_search GROUP BY id)", []string{})
         sqlite_exec(db, "DELETE FROM artifact_search WHERE id NOT IN (SELECT id FROM artifacts)", []string{})
         sqlite_exec(db, "INSERT OR REPLACE INTO search_index_state(id, built, cursor) VALUES(1,?,?)", []string{str(now()), str(maxcur)})
     }
@@ -819,7 +820,7 @@ func fts_ascii_token(tok) (yes) {
 // fts_query — OR the query terms. ASCII punctuation is stripped so user input can never
 // become FTS syntax; Unicode letters are preserved. Short terms stay exact ("ma" must not match
 // "machin"); longer ASCII terms use FTS prefix matching, which makes "feats" find "feature/features" without hand-written synonyms.
-func fts_query(q) (out) {
+func fts_query_op(q, joiner) (out) {
     q = space_norm(to_lower(q))
     if q == "" { return }
     clean := ""
@@ -856,7 +857,7 @@ func fts_query(q) (out) {
             needle := "," + tok + ","
             if index(seen, needle) < 0 {
                 seen = seen + tok + ","
-                if count > 0 { out = out + " OR " }
+                if count > 0 { out = out + joiner }
                 if tok == "and" || tok == "or" || tok == "not" {
                     out = out + fts_quote(tok)
                 } else {
@@ -869,6 +870,12 @@ func fts_query(q) (out) {
         i = i + 1
     }
 }
+
+// fts_query — strict natural-language search: all surviving terms must match (FTS implicit AND).
+func fts_query(q) (out) { out = fts_query_op(q, " ") }
+
+// fts_query_or — recall fallback used only when the strict form has no matches at all.
+func fts_query_or(q) (out) { out = fts_query_op(q, " OR ") }
 
 // search_hit_json — compact, directly actionable result row. `rank` is ordinal (1 = best).
 func search_hit_json(base, a, rank) (out) {
@@ -2612,13 +2619,29 @@ func h_search(req) (res) {
     args = append(args, str(scan))
     rows := sqlite_query(db, sql, args)
     ars := parse(rows, []SearchHitRow{})
+    match_mode := "all"
+    if use_fts == 1 && len(ars) == 0 {
+        fq_or := fts_query_or(q)
+        if fq_or != "" && fq_or != fq {
+            args2 := []string{}
+            args2 = append(args2, fq_or)
+            ai2 := 1
+            for ai2 < len(args) { args2 = append(args2, args[ai2]); ai2 = ai2 + 1 }
+            rows = sqlite_query(db, sql, args2)
+            ars = parse(rows, []SearchHitRow{})
+            if len(ars) > 0 { match_mode = "any" }
+        }
+    }
     base := pubbase(req)
     out := "["
     i := 0
     count := 0
+    seen_ids := ","
     while i < len(ars) && count < limit {
         a := ars[i]
-        if can_read(db, a.id, req) == 1 {
+        idmark := "," + a.id + ","
+        if can_read(db, a.id, req) == 1 && index(seen_ids, idmark) < 0 {
+            seen_ids = seen_ids + a.id + ","
             if count > 0 { out = out + "," }
             out = out + search_hit_json(base, a, count + 1)
             count = count + 1
@@ -2628,7 +2651,7 @@ func h_search(req) (res) {
     sqlite_close(db)
     engine := "metadata"
     if use_fts == 1 { engine = "fts5" }
-    res = ok_json("{\"ok\":true,\"count\":" + str(count) + ",\"limit\":" + str(limit) + ",\"engine\":\"" + engine + "\",\"artifacts\":" + out + "]}")
+    res = ok_json("{\"ok\":true,\"count\":" + str(count) + ",\"limit\":" + str(limit) + ",\"engine\":\"" + engine + "\",\"match_mode\":\"" + match_mode + "\",\"artifacts\":" + out + "]}")
 }
 
 // GET /v1/artifacts/<id>/diff?v1=&v2= — line-delta diff between two versions.
