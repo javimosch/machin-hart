@@ -32,6 +32,9 @@ type LabelRow struct { artifact_id string  version int  label string  created in
 type AdmOwn struct { owner string  cnt int  updated int  bytes int  has_key int }
 type DomainRow struct { domain string  owner string  artifact string  version int  no_chrome int  created int  updated int }
 type SkillRow struct { id string  owner string  name string  title string  visibility string  updated int  meta string  html string }
+type IdRow struct { id string }
+type SearchDocRow struct { id string  owner string  name string  title string  data string  meta string  agent string  run_id string  parent_id string  tags string  html string }
+type SearchHitRow struct { id string  owner string  name string  title string  latest int  data string  visibility string  read_key_hash string  created int  updated int  meta string  agent string  run_id string  parent_id string  tags string  snip string }
 
 // Foreign C functions for daemon plumbing (libc; no extra linking).
 extern "unistd" {
@@ -377,6 +380,7 @@ func opendb() (db) {
     sqlite_exec(db, "ALTER TABLE joins ADD COLUMN next TEXT DEFAULT ''", []string{})       // browser flow: same-origin path to return to after sign-in
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS oidc_meta(issuer TEXT PRIMARY KEY, authz TEXT, token TEXT, userinfo TEXT, fetched INTEGER)", []string{})   // cached OIDC discovery per issuer
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS domains(domain TEXT PRIMARY KEY, owner TEXT, artifact TEXT, version INTEGER DEFAULT 0, no_chrome INTEGER DEFAULT 1, created INTEGER, updated INTEGER)", []string{})   // multi-tenant (#16 slice 1): custom domain -> artifact mapping (serve by Host)
+    search_setup(db)
 }
 
 // referer_host — the bare host of an inbound Referer header ("" -> "direct"). Self-referrals
@@ -616,6 +620,237 @@ func as_meta(s) (out) {
     if err == "" { out = s; return }
     // Fallback: if it looks like JSON object, keep it raw; otherwise return {}.
     if substr(s, 0, 1) == "{" && substr(s, len(s) - 1, len(s)) == "}" { out = s; return }
+}
+
+// ---- artifact search index ------------------------------------------------------
+// SQLite FTS5 over the latest artifact body + metadata. The index is a read model only:
+// artifacts/versions remain the source of truth, and every mutation reindexes that one id.
+
+// as_json_object / as_json_array — defensive validators for values interpolated into JSON output.
+func as_json_object(s) (out) {
+    out = "{}"
+    if s == "" { return }
+    if substr(s, 0, 1) == "{" && substr(s, len(s) - 1, len(s)) == "}" { out = s }
+}
+
+func as_json_array(s) (out) {
+    out = "[]"
+    if s == "" { return }
+    if substr(s, 0, 1) == "[" && substr(s, len(s) - 1, len(s)) == "]" { out = s }
+}
+
+func search_fts_exists(db) (ok) {
+    ok = 0
+    rows := sqlite_query(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'artifact_search'", []string{})
+    if rows != "" && rows != "[]" { ok = 1 }
+}
+
+// search_remove_tag_block — remove paired <tag>…</tag> blocks (script/style) before indexing.
+// Works on chunks rather than chars so a normal artifact stays cheap to index.
+func search_remove_tag_block(html, tag) (out) {
+    out = html
+    lc := to_lower(out)
+    open := "<" + tag
+    close := "</" + tag + ">"
+    rounds := 0
+    done := 0
+    for done == 0 && rounds < 100 {
+        si := index(lc, open)
+        if si < 0 {
+            done = 1
+        } else {
+            rest := substr(lc, si, len(lc))
+            ge := index(rest, ">")
+            if ge < 0 {
+                out = substr(out, 0, si)
+                done = 1
+            } else {
+                ei := index(rest, close)
+                end := si + ge + 1
+                if ei >= 0 { end = si + ei + len(close) }
+                out = substr(out, 0, si) + " " + substr(out, end, len(out))
+                lc = to_lower(out)
+            }
+        }
+        rounds = rounds + 1
+    }
+}
+
+// search_html_text — strip markup, scripts, styles, comments/attributes and entities, then cap
+// the indexed text. Stripping attributes matters: inline data URIs must not swamp the index.
+func search_html_text(html) (t) {
+    t = search_remove_tag_block(html, "script")
+    t = search_remove_tag_block(t, "style")
+    t = regex_replace(t, "<[^>]*>", " ")
+    t = regex_replace(t, "&[A-Za-z0-9#]+;", " ")
+    t = regex_replace(t, "[[:space:]]+", " ")
+    if len(t) > 65536 { t = substr(t, 0, 65536) }
+}
+
+func search_delete(db, id) {
+    if search_fts_exists(db) == 0 { return }
+    sqlite_exec(db, "DELETE FROM artifact_search WHERE id = ?", []string{id})
+}
+
+// search_reindex_artifact — refresh one row from the artifact's latest version and live data.
+func search_reindex_artifact(db, id) {
+    if search_fts_exists(db) == 0 { return }
+    rows := sqlite_query(db, "SELECT a.id AS id, a.owner AS owner, a.name AS name, a.title AS title, a.data AS data, a.meta AS meta, a.agent AS agent, a.run_id AS run_id, a.parent_id AS parent_id, a.tags AS tags, COALESCE(v.html,'') AS html FROM artifacts a LEFT JOIN versions v ON v.artifact_id = a.id AND v.version = a.latest WHERE a.id = ?", []string{id})
+    ds := parse(rows, []SearchDocRow{})
+    if len(ds) == 0 { search_delete(db, id); return }
+    d := ds[0]
+    sm_title, sm_desc, sm_kw := skill_meta_resolve(d.html, d.meta, d.title, d.name)
+    title := d.title
+    if title == "" { title = sm_title }
+    metadata := d.data + " " + d.meta + " " + d.tags + " " + d.agent + " " + d.run_id + " " + d.parent_id + " " + sm_desc + " " + sm_kw
+    metadata = regex_replace(metadata, "[[:space:]]+", " ")
+    if len(metadata) > 16384 { metadata = substr(metadata, 0, 16384) }
+    body := search_html_text(d.html)
+    sqlite_exec(db, "DELETE FROM artifact_search WHERE id = ?", []string{id})
+    sqlite_exec(db, "INSERT INTO artifact_search(id, owner, name, title, metadata, body) VALUES(?,?,?,?,?,?)", []string{d.id, d.owner, d.name, title, metadata, body})
+}
+
+func search_reindex_all(db) {
+    if search_fts_exists(db) == 0 { return }
+    sqlite_exec(db, "DELETE FROM artifact_search", []string{})
+    rows := sqlite_query(db, "SELECT id FROM artifacts", []string{})
+    ids := parse(rows, []IdRow{})
+    i := 0
+    for i < len(ids) {
+        search_reindex_artifact(db, ids[i].id)
+        i = i + 1
+    }
+}
+
+// search_setup — create/backfill the FTS index once. If FTS5 is unavailable the daemon keeps
+// serving and /v1/search falls back to the legacy metadata scan.
+func search_setup(db) {
+    if search_fts_exists(db) == 0 {
+        rc := sqlite_exec(db, "CREATE VIRTUAL TABLE IF NOT EXISTS artifact_search USING fts5(id UNINDEXED, owner, name, title, metadata, body, tokenize='porter unicode61')", []string{})
+        if rc != 0 { return }
+    }
+    if search_fts_exists(db) == 0 { return }
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS search_index_state(id INTEGER PRIMARY KEY, built INTEGER DEFAULT 0)", []string{})
+    rows := sqlite_query(db, "SELECT built FROM search_index_state WHERE id = 1", []string{})
+    if rows == "" || rows == "[]" {
+        search_reindex_all(db)
+        sqlite_exec(db, "INSERT OR REPLACE INTO search_index_state(id, built) VALUES(1,?)", []string{str(now())})
+    }
+}
+
+// space_norm — collapse all whitespace to single spaces for query tokenization.
+func space_norm(s) (out) {
+    out = replace(s, "\t", " ")
+    out = replace(out, "\r", " ")
+    out = replace(out, "\n", " ")
+    out = regex_replace(out, "[[:space:]]+", " ")
+    out = trim(out)
+}
+
+// fts_quote — quote one user term as an FTS5 string, doubling embedded quotes.
+func fts_quote(tok) (out) {
+    out = "\""
+    i := 0
+    for i < len(tok) {
+        c := substr(tok, i, i + 1)
+        if c == "\"" { out = out + "\"\"" } else { out = out + c }
+        i = i + 1
+    }
+    out = out + "\""
+}
+
+// fts_stopword — high-frequency natural-language fillers add noise without helping recall.
+func fts_stopword(tok) (yes) {
+    yes = 0
+    if tok == "a" || tok == "an" || tok == "the" || tok == "of" || tok == "to" || tok == "in" || tok == "on" || tok == "for" || tok == "with" || tok == "is" || tok == "are" { yes = 1 }
+}
+
+// fts_punct — ASCII punctuation/whitespace is a token separator. Everything else (notably
+// UTF-8 bytes) is preserved so accented content remains searchable without becoming FTS syntax.
+func fts_punct(c) (yes) {
+    yes = 0
+    if index("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ ", c) >= 0 { yes = 1 }
+}
+
+// fts_ascii_token — prefix expansion is reliable for ASCII terms; Unicode terms stay exact
+// because porter stemming of accented words is not byte-prefix compatible.
+func fts_ascii_token(tok) (yes) {
+    yes = 1
+    i := 0
+    for i < len(tok) {
+        c := substr(tok, i, i + 1)
+        ok := 0
+        if c >= "a" && c <= "z" { ok = 1 }
+        if c >= "0" && c <= "9" { ok = 1 }
+        if ok == 0 { yes = 0 }
+        i = i + 1
+    }
+}
+
+// fts_query — OR the query terms. ASCII punctuation is stripped so user input can never
+// become FTS syntax; Unicode letters are preserved. Short terms stay exact ("ma" must not match
+// "machin"); longer ASCII terms use FTS prefix matching, which makes "feats" find "feature/features" without hand-written synonyms.
+func fts_query(q) (out) {
+    q = space_norm(to_lower(q))
+    if q == "" { return }
+    clean := ""
+    ci := 0
+    for ci < len(q) {
+        c := substr(q, ci, ci + 1)
+        keep := 0
+        if c >= "a" && c <= "z" { keep = 1 }
+        if c >= "0" && c <= "9" { keep = 1 }
+        if keep == 1 {
+            clean = clean + c
+        } else {
+            if fts_punct(c) == 1 {
+                clean = clean + " "
+            } else {
+                clean = clean + c
+            }
+        }
+        ci = ci + 1
+    }
+    clean = space_norm(clean)
+    if clean == "" { return }
+    parts := split(clean, " ")
+    out = ""
+    count := 0
+    seen := ","
+    i := 0
+    for i < len(parts) && count < 8 {
+        tok := trim(parts[i])
+        if tok != "" && (len(tok) > 1 || len(parts) == 1) {
+            if (tok == "and" || tok == "or" || tok == "not" || fts_stopword(tok) == 1) && len(parts) > 1 { tok = "" }
+        }
+        if tok != "" {
+            needle := "," + tok + ","
+            if index(seen, needle) < 0 {
+                seen = seen + tok + ","
+                if count > 0 { out = out + " OR " }
+                if tok == "and" || tok == "or" || tok == "not" {
+                    out = out + fts_quote(tok)
+                } else {
+                    out = out + tok
+                    if len(tok) >= 4 && fts_ascii_token(tok) == 1 { out = out + "*" }
+                }
+                count = count + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+// search_hit_json — compact, directly actionable result row. `rank` is ordinal (1 = best).
+func search_hit_json(base, a, rank) (out) {
+    meta := as_json_object(a.meta)
+    tags := as_json_array(a.tags)
+    descraw, _ := json_get(meta, ".description")
+    desc := trim(unq(descraw))
+    kwraw, _ := json_get(meta, ".keywords")
+    kw := as_json_array(kwraw)
+    snip := trim(a.snip)
+    out = "{\"rank\":" + str(rank) + ",\"id\":\"" + a.id + "\",\"owner\":\"" + a.owner + "\",\"name\":\"" + a.name + "\",\"title\":\"" + jesc(a.title) + "\",\"description\":\"" + jesc(desc) + "\",\"keywords\":" + kw + ",\"url\":\"" + base + "/a/" + a.id + "\",\"latest\":" + str(a.latest) + ",\"visibility\":\"" + a.visibility + "\",\"updated\":" + str(a.updated) + ",\"snippet\":\"" + jesc(snip) + "\",\"meta\":" + meta + ",\"agent\":\"" + jesc(a.agent) + "\",\"run_id\":\"" + jesc(a.run_id) + "\",\"parent_id\":\"" + jesc(a.parent_id) + "\",\"tags\":" + tags + "}"
 }
 
 // ---- skill metadata extraction -------------------------------------------------
@@ -1769,6 +2004,7 @@ func h_publish(req) (res) {
         sqlite_exec(db, "INSERT INTO artifacts(id, owner, name, title, latest, visibility, read_key_hash, created, updated, fresh_ttl, live, csp_mode, csp_policy, no_chrome, meta, agent, run_id, parent_id, tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", []string{id, owner, artifact, title, str(ver), vis, rkh, str(n), str(n), str(parse_int(query(req, "fresh"))), str(livep), csp_mode, csp_policy, str(ncp), p_meta, p_agent, p_run, p_parent, p_tags})
     }
     if deduped == 0 { sqlite_exec(db, "INSERT INTO versions(artifact_id, version, title, format, html, hash, created, meta, agent, run_id, parent_id, tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", []string{id, str(ver), title, format, body, hash, str(n), p_meta, p_agent, p_run, p_parent, p_tags}) }
+    search_reindex_artifact(db, id)
     audit(db, "publish", owner, id, ver, format, req)
     // Apply the artifact's retention, if it has one. Done here rather than by a sweeper so
     // a timer-driven artifact can never accumulate between sweeps — the growth is exactly
@@ -1827,6 +2063,7 @@ func h_data(req) (res) {
     d_meta := ars[0].meta
     if d_meta_raw != "" { d_meta = as_meta(d_meta_raw) }
     sqlite_exec(db, "UPDATE artifacts SET data = ?, updated = ?, data_updated = ?, agent = ?, run_id = ?, meta = ? WHERE id = ?", []string{body, str(now()), str(now()), d_agent, d_run, d_meta, id})
+    search_reindex_artifact(db, id)
     audit(db, "data", ars[0].owner, id, 0, "", req)
     sqlite_close(db)
     base := pubbase(req)
@@ -2018,6 +2255,8 @@ func h_admin_mv(req) (res) {
     sqlite_exec(db, "UPDATE versions SET artifact_id = ? WHERE artifact_id = ?", []string{nnid, from})
     sqlite_exec(db, "UPDATE refresh SET artifact_id = ? WHERE artifact_id = ?", []string{nnid, from})   // self-refresh source follows the move
     sqlite_exec(db, "COMMIT", []string{})
+    search_delete(db, from)
+    search_reindex_artifact(db, nnid)
     audit(db, "admin-mv", nowner, nnid, 0, "from " + from, req)
     sqlite_close(db)
     i = 0
@@ -2278,6 +2517,7 @@ func h_meta(req, id) (res) {
         if owner_authorized(db, ars[0].owner, req) == 0 { sqlite_close(db); return response("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"owner key required\"}") }
         newm := as_meta(req.body)
         sqlite_exec(db, "UPDATE artifacts SET meta = ? WHERE id = ?", []string{newm, id})
+        search_reindex_artifact(db, id)
         sqlite_close(db)
         res = ok_json("{\"ok\":true,\"id\":\"" + id + "\",\"meta\":" + newm + "}")
         return
@@ -2286,7 +2526,9 @@ func h_meta(req, id) (res) {
     res = response("405 Method Not Allowed", "application/json", "{\"ok\":false,\"error\":\"method not allowed\"}")
 }
 
-// GET /v1/search?q=&owner=&tag=&agent=&run=&limit= — search artifacts by provenance and content.
+// GET /v1/search?q=&owner=&tag=&agent=&run=&limit= — ranked cross-owner artifact discovery.
+// With FTS5 available, q searches title/name/metadata/live data and the visible text of the
+// latest artifact body. Results are relevance-ordered and include url/description/snippet.
 func h_search(req) (res) {
     db := opendb()
     if check_token(req) == 0 { sqlite_close(db); return response("401 Unauthorized", "application/json", "{\"ok\":false,\"error\":\"token required\"}") }
@@ -2298,13 +2540,28 @@ func h_search(req) (res) {
     limit := parse_int(query(req, "limit"))
     if limit <= 0 { limit = 50 }
     if limit > 1000 { limit = 1000 }
-    sql := "SELECT id, owner, name, title, latest, data, visibility, read_key_hash, created, updated, meta, agent, run_id, parent_id, tags FROM artifacts WHERE 1=1"
+    scan := limit * 5
+    if scan < 100 { scan = 100 }
+    if scan > 1000 { scan = 1000 }
     args := []string{}
-    if owner != "" { sql = sql + " AND owner = ?"; args = append(args, owner) }
-    if agent != "" { sql = sql + " AND LOWER(agent) = ?"; args = append(args, agent) }
-    if run != "" { sql = sql + " AND run_id = ?"; args = append(args, run) }
-    if tag != "" { sql = sql + " AND (LOWER(tags) LIKE ? OR LOWER(meta) LIKE ?)"; args = append(args, "%\"" + tag + "\"%"); args = append(args, "%\"" + tag + "\"%") }
-    if q != "" {
+    use_fts := 0
+    fq := ""
+    if q != "" { fq = fts_query(q) }
+    sql := ""
+    if fq != "" && search_fts_exists(db) == 1 {
+        use_fts = 1
+        sql = "SELECT a.id AS id, a.owner AS owner, a.name AS name, a.title AS title, a.latest AS latest, a.data AS data, a.visibility AS visibility, a.read_key_hash AS read_key_hash, a.created AS created, a.updated AS updated, a.meta AS meta, a.agent AS agent, a.run_id AS run_id, a.parent_id AS parent_id, a.tags AS tags, snippet(artifact_search, 5, '', '', ' … ', 18) AS snip FROM artifact_search JOIN artifacts a ON a.id = artifact_search.id WHERE artifact_search MATCH ?"
+        args = append(args, fq)
+    } else {
+        sql = "SELECT id, owner, name, title, latest, data, visibility, read_key_hash, created, updated, meta, agent, run_id, parent_id, tags, '' AS snip FROM artifacts WHERE 1=1"
+    }
+    p := ""
+    if use_fts == 1 { p = "a." }
+    if owner != "" { sql = sql + " AND " + p + "owner = ?"; args = append(args, owner) }
+    if agent != "" { sql = sql + " AND LOWER(" + p + "agent) = ?"; args = append(args, agent) }
+    if run != "" { sql = sql + " AND " + p + "run_id = ?"; args = append(args, run) }
+    if tag != "" { sql = sql + " AND (LOWER(" + p + "tags) LIKE ? OR LOWER(" + p + "meta) LIKE ?)"; args = append(args, "%\"" + tag + "\"%"); args = append(args, "%\"" + tag + "\"%") }
+    if use_fts == 0 && q != "" {
         tokens := split(q, " ")
         ti := 0
         while ti < len(tokens) {
@@ -2318,10 +2575,15 @@ func h_search(req) (res) {
             ti = ti + 1
         }
     }
-    sql = sql + " ORDER BY updated DESC LIMIT ?"
-    args = append(args, str(limit * 3))
+    if use_fts == 1 {
+        sql = sql + " ORDER BY bm25(artifact_search, 0.0, 5.0, 7.0, 10.0, 4.0, 1.0), a.updated DESC LIMIT ?"
+    } else {
+        sql = sql + " ORDER BY updated DESC LIMIT ?"
+    }
+    args = append(args, str(scan))
     rows := sqlite_query(db, sql, args)
-    ars := parse(rows, []ArtRow{})
+    ars := parse(rows, []SearchHitRow{})
+    base := pubbase(req)
     out := "["
     i := 0
     count := 0
@@ -2329,13 +2591,15 @@ func h_search(req) (res) {
         a := ars[i]
         if can_read(db, a.id, req) == 1 {
             if count > 0 { out = out + "," }
-            out = out + "{\"id\":\"" + a.id + "\",\"owner\":\"" + a.owner + "\",\"name\":\"" + a.name + "\",\"title\":\"" + jesc(a.title) + "\",\"latest\":" + str(a.latest) + ",\"visibility\":\"" + a.visibility + "\",\"updated\":" + str(a.updated) + ",\"meta\":" + a.meta + ",\"agent\":\"" + jesc(a.agent) + "\",\"run_id\":\"" + jesc(a.run_id) + "\",\"parent_id\":\"" + jesc(a.parent_id) + "\",\"tags\":" + a.tags + "}"
+            out = out + search_hit_json(base, a, count + 1)
             count = count + 1
         }
         i = i + 1
     }
     sqlite_close(db)
-    res = ok_json("{\"ok\":true,\"count\":" + str(count) + ",\"limit\":" + str(limit) + ",\"artifacts\":" + out + "]}")
+    engine := "metadata"
+    if use_fts == 1 { engine = "fts5" }
+    res = ok_json("{\"ok\":true,\"count\":" + str(count) + ",\"limit\":" + str(limit) + ",\"engine\":\"" + engine + "\",\"artifacts\":" + out + "]}")
 }
 
 // GET /v1/artifacts/<id>/diff?v1=&v2= — line-delta diff between two versions.
@@ -2505,6 +2769,7 @@ func h_delete(req, id) (res) {
     domain_delete_for_id(db, id, req)
     audit(db, "rm", oa[0].owner, id, 0, "", req)
     sqlite_exec(db, "DELETE FROM artifacts WHERE id = ?", []string{id})
+    search_delete(db, id)
     sqlite_close(db)
     res = ok_json("{\"ok\":true,\"deleted\":\"" + id + "\"}")
 }
@@ -2523,6 +2788,7 @@ func h_rollback(req, id, target) (res) {
     vs := parse(vrows, []VerRow{})
     if len(vs) == 0 { sqlite_close(db); return response("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"no such version — see hart versions <id>\"}") }
     sqlite_exec(db, "UPDATE artifacts SET latest = ?, updated = ? WHERE id = ?", []string{str(target), str(now()), id})
+    search_reindex_artifact(db, id)
     audit(db, "rollback", oa[0].owner, id, target, "", req)
     sqlite_close(db)
     base := pubbase(req)
@@ -3177,12 +3443,12 @@ func guide_md(base, authline) (g) {
     g = g + "## Versioning\n\nRe-publishing the same `--owner/--artifact` appends a version; `latest` tracks newest, old versions are immutably pinned.\n- `" + base + "/a/<owner>/<artifact>` or `/latest` -> newest\n- `.../v<n>` -> a pinned version\n- `hart rollback <id> <v>` re-points latest (non-destructive)\n\n"
     g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n"
     g = g + "## Visibility\n\n- **unlisted** (default) — public read, not listed\n- **public** — public read + listed at `/explore` and `/o/<owner>` (`hart explore [q]`)\n- **private** — gated read: browsers get an unlock page (password -> signed cookie); agents send `X-Hart-Read-Key` (`HART_READ_KEY`).\n- **team** (hart Pro) — gated read by **team membership**, not a password: any member of the owner reads it with their `X-Hart-Member-Key` (from `hart team invite` / `hart join <owner>`). No shared secret. Owner-key/admin always read (also the failsafe if the license lapses). Add members with `hart team invite <owner> <email> --role reader|writer` — a `reader` can read team artifacts but never write. Group harts within a team with `--tag`, and list them with `hart list --owner <owner> --visibility team`. In a browser, a member visits the artifact and clicks **Sign in with your team** (OIDC via `/team/signin`) to get a read-scoped session cookie — no header needed.\n\nSet with `--visibility` / `--read-key` at publish, or `hart visibility <id> <mode>` later.\n\n"
-    g = g + "## Ownership (write protection)\n\nOn a free instance, the first write to a new `--owner` claims it. Pass `--owner-key <secret>` (or `HART_OWNER_KEY`) to claim a namespace; then all writes to that owner require the key (else 403). To retrofit a key on an existing open namespace (or rotate a keyed one), use `hart owner-key <owner> <new-key>` (admin or current owner key required). Anonymous (no-owner) artifacts get a random id.\n\n## Memory layer (provenance, search, lineage)\n\nArtifacts can carry provenance so agents can trace, find, and relate their work. At publish: `--agent <name> --run <id> --parent <id> --tags a,b --meta \'{...}\'`. `hart get` and `hart versions` return this metadata.\n\n- `hart search [query] [--owner --tag --agent --run --limit]` searches title, name, data, tags, meta, agent, run_id, owner, and parent_id. Visibility is respected.\n- `hart meta <id> [json]` reads or overwrites an artifact\'s structured meta JSON.\n- `hart lineage <id>` walks the `parent_id` chain up to 20 hops.\n- `hart diff <id> <v1> <v2>` reports changed/lines_added/lines_removed/size_delta.\n- `hart checkpoint <id>[@v] --name <label>` labels a version; `hart labels <id>` lists them.\n- `hart link <from> <to> --rel derived|depends|related|supersedes` relates two artifacts; `hart related <id>` follows those links.\n\n"
+    g = g + "## Ownership (write protection)\n\nOn a free instance, the first write to a new `--owner` claims it. Pass `--owner-key <secret>` (or `HART_OWNER_KEY`) to claim a namespace; then all writes to that owner require the key (else 403). To retrofit a key on an existing open namespace (or rotate a keyed one), use `hart owner-key <owner> <new-key>` (admin or current owner key required). Anonymous (no-owner) artifacts get a random id.\n\n## Memory layer (provenance, search, lineage)\n\nArtifacts can carry provenance so agents can trace, find, and relate their work. At publish: `--agent <name> --run <id> --parent <id> --tags a,b --meta '{...}'`. `hart get` and `hart versions` return this metadata.\n\n- `hart search [query] [--owner --tag --agent --run --limit]` is ranked full-text artifact discovery across title, name, owner, tags, meta, live data, provenance, and the visible text of the latest artifact body. Results include canonical URLs, descriptions, and snippets. Visibility is respected.\n- `hart meta <id> [json]` reads or overwrites an artifact's structured meta JSON.\n- `hart lineage <id>` walks the `parent_id` chain up to 20 hops.\n- `hart diff <id> <v1> <v2>` reports changed/lines_added/lines_removed/size_delta.\n- `hart checkpoint <id>[@v] --name <label>` labels a version; `hart labels <id>` lists them.\n- `hart link <from> <to> --rel derived|depends|related|supersedes` relates two artifacts; `hart related <id>` follows those links.\n\n"
     g = g + "## JSX\n\n`hart publish app.jsx --format jsx` — author React/JSX; the daemon serves a same-origin React+Babel runtime and transpiles in-browser. No build step, no CDN. `React`/`ReactDOM` are globals; render into `#root`.\n\n"
     g = g + "## Deliverables: chrome off, per artifact\n\nThe hart chrome (the badge, `More from <owner>`, `Explore public`, `Copy curl`) is right for a page that IS a hart page. It is wrong for a **deliverable** — a report you publish on a client's behalf, carrying their name, which they may forward. The chrome invites its reader off that document and back to your other work, and if an artifact is ever published `public` by mistake, the chrome is what turns that one-word slip into a browsable index of everyone else's reports. `unlisted` alone is one word from being wrong; removing the invitation is the durable fix.\n\n```sh\nhart publish report.html --owner you --artifact acme-q3 --no-chrome   # publish as a deliverable\nhart chrome you/acme-q3 off                                          # or flip an existing one\nhart chrome you/acme-q3 on                                           # restore\nhart get you/acme-q3            # -> \\\"no_chrome\\\":1\n```\nOpt-in: the default is chrome ON, so nothing already published changes. A **plain republish keeps the setting** — you cannot silently re-attach the chrome to a deliverable by pushing a new version. Pass `--chrome` to deliberately put it back. Custom-domain mappings are chromeless already; this covers the `/a/<id>` URL, which is the one you actually hand to a client.\n\n"
     g = g + "## Custom domains (multi-tenant / self-service)\n\nServe an artifact on a creator's own domain. hart maps `Host -> artifact` and serves it at `/`; **provisioning stays in your reverse proxy** (Traefik) — hart only records the mapping and serves it by the `Host` header. On a shared instance, `*.hart.intrane.fr`-style subdomains can be self-service: any owner can claim `<label>.<owner>.hart.intrane.fr` and the daemon enforces limits, an allow/deny list, and anti-hijack rules.\n\n```sh\nhart domain you/landing shop.example.com                 # map (served chromeless at /)\nhart domain you/landing shop.example.com --emit-traefik  # + print a ready Traefik router block\nhart domain you/landing you.shop.example.com --read-key <pw>  # private artifact needs its read key\nhart domains                                             # list mappings (JSON)\nhart domains --prune                                    # admin: remove orphan/stale mappings\nhart domain-rm shop.example.com                          # unmap\ncurl -s -X POST '"" + base + ""/v1/domain/check?domain=foo.example.com   # check availability\n```\nPoint the domain at hart in Traefik with a host-only rule (TLS via your cert resolver) — `--emit-traefik --service-url <hart-url>` prints exactly that block for the proxy's watched dir. For wildcard instance subdomains (`*.hart.intrane.fr`) use a single Traefik `HostRegexp` or `*.hart.intrane.fr` router instead of per-domain configs. A mapped page is served **chromeless** (the hart chrome/links are dropped) and its absolute links use the custom host, not the instance host. Pair with `--csp-mode landing` for funnels that load Stripe/analytics/fonts. A **private** mapped artifact still requires its read key. Pass `--chrome` to keep the hart chrome.\n\n**Domain policy knobs** (server env): `HART_DOMAIN_ALLOW` (comma patterns, e.g. `*.example.com` — if set, only matching domains allowed), `HART_DOMAIN_DENY` (comma patterns, blocked even if allowed), `HART_DOMAIN_PRIVATE_PATTERNS` (matching domains force the artifact to be private / read-key gated), `HART_DOMAIN_SUBDOMAIN_OWNER_MATCH=1` (for `*.hart.intrane.fr` the label before the instance host must match the owner, e.g. `foo.alice.hart.intrane.fr` is owned by `alice`), `HART_DOMAIN_MAX_PER_OWNER` (default unlimited), `HART_DOMAIN_GC_INTERVAL` (duration, e.g. `5m` — background cleanup of orphan/stale mappings). Optional `HART_DOMAIN_HOOK` runs `<hook> add|remove <domain> <owner> <artifact>` on every mapping change so an external provisioner (e.g. `hart-domain-sync`) can reconcile Traefik/Cloudflare automatically (off by default).\n\n**Anti-hijack.** Overwriting an existing domain mapping requires the **current owner's key** plus the **new owner's key**. For `hart domain`, pass `--owner-key` (or `HART_OWNER_KEY_<owner>`) for the new owner; the CLI fetches the current owner and adds its `HART_OWNER_KEY_<current>` automatically.\n\n**Fetch a raw body server-side.** A platform backend can pull the raw stored HTML/JSX of an artifact (e.g. to re-serve it or deliver a gated download) with `hart get <id> --html [--read-key <pw>] [--version <n>]` (API: `GET /v1/artifacts/<id>/html`). Public/unlisted need no key; a private artifact needs its read key — no owner/admin token required.\n\n"
     g = g + "## Skill catalog\n\nAny artifact can be published and discovered as an agent **skill**. Include `<meta>` tags in the `<head>`:\n\n```html\n<meta name=\"title\" content=\"My skill\">\n<meta name=\"description\" content=\"One-line description\">\n<meta name=\"keywords\" content=\"agent, skill, ops\">\n```\n\n- `--title` (or API `title=`) wins over `<meta name=\"title\">`.\n- `--meta '{\"description\":\"...\"}'` wins over the HTML `<meta name=\"description\">`; if `--meta` is omitted, the HTML-derived value is stored and overwrites any previous HTML-derived value on re-publish.\n- `<meta name=\"keywords\">` is normalized to a JSON array.\n\nList skills with `hart list --owner <who> --format skills` or `GET " + base + "/v1/skills/<owner>`. The response includes `id`, `title`, `description`, `keywords`, `visibility`, and `url` for each artifact. Private artifacts are only described for callers with the read key, owner key, or admin token; `hart get <id>` returns `description` and `keywords` when present. `hart search --tag <kw>` matches both `tags` and extracted `keywords`.\n\n"
-    g = g + "## Commands\n\n| cmd | does |\n|---|---|\n| `publish <file> [--owner --artifact --title --format html\\|jsx --visibility --read-key --csp-mode strict\\|landing\\|custom --csp-policy --unguessable --dry-run --force]` | upload -> {id,url,version} |\n| `data <id> '<json>'` | update the live data (re-renders) |\n| `visibility <id> <unlisted\\|public\\|private> [--read-key --clear-read-key]` | change visibility |\n| `chrome <id> <on\\|off>` | per-artifact hart chrome — off for client-facing deliverables |\n| `versions <id>` / `rollback <id> <v>` | history / revert |\n| `retain <id> <N\\|off>` | keep only the newest N versions (prunes now); for timer-published dashboards where history is cost |\n| `list [--owner <who>] [--format skills]` / `get <id> [--html --read-key]` / `rm <id>` | manage (`--format skills` = compact skill catalog; get --html = raw stored body) |\n| `owner-key <owner> <new-key>` | set/rotate the owner key for a namespace (admin or current key required) |\n| `domain <id> <domain> [--chrome --emit-traefik --read-key <pw>]` / `domain-rm <domain>` / `domains [--prune]` | map a custom domain to an artifact; `--prune` removes orphan/stale mappings (admin) |\n| `stats <id>` | living-deliverable analytics: views, last view, freshness, top referrers |\n| `feedback <msg> [--kind bug\\|idea\\|praise] [--context <c>]` | send feedback (dual-writes to this instance + a central relay) |\n| `fresh <id> <30s\\|15m\\|2h\\|1d\\|off>` | set/clear a freshness SLA |\n| `refresh <id> [--url <URL>\\|--cmd '<sh>'] --every <dur> [--header 'H: v']\\|--off\\|--now` | daemon self-refreshes the artifact's data on a schedule (living loop) |\n| `live <id> <on\\|off>` | allow the page to poll its own data.json and repaint live (opt-in CSP relax) |\n| `upgrade [--plan pro]` | mint a checkout link to buy hart Pro (give the URL to the human to pay) |\n| `license <key>` / `license status` | set / inspect the hart Pro license (unlocks pro features) |\n| `audit [--owner --action --since --limit]` | who changed what — the audit log (**hart Pro**) |\n| `team add\\|invite\\|list\\|rm <owner> [<email>]` | manage team members / per-member keys (**hart Pro**) |\n| `join <owner>` | SSO self-onboarding — sign in once, receive your member key (**hart Pro**) |\n| `stale [--owner <who>] [--older-than <dur>]` | living deliverables that went quiet (JSON signal) |\n| `explore [query]` | public discovery feed (JSON) |\n| `meta <id> [json]` | read or overwrite artifact meta JSON |\n| `search [query] [--owner --tag --agent --run --limit]` | memory-layer artifact search |\n| `diff <id> <v1> <v2>` | line/byte delta between two versions |\n| `lineage <id>` | walk the parent chain (provenance) |\n| `checkpoint <id>[@v] --name <label>` | label a version |\n| `labels <id>` | list checkpoint labels |\n| `link <from> <to> --rel <derived|depends|related|supersedes>` | relate two artifacts |\n| `related <id>` | artifacts linked to/from this id |\n| `admin owners` / `admin list [--owner <who>]` | operator cross-owner visibility (needs `HART_ADMIN_TOKEN`) |\n| `serve [port]` | run the daemon |\n| `daemon start\|stop\|status [--port N]` | background daemon lifecycle (per-port pid file, /_health probe, SIGTERM; no HTTP shutdown route) |\n| `mcp` | run as a stdio MCP server (native tools for MCP agents) |\n| `guide` / `skill` | this manual / a drop-in agent SKILL.md |\n\n## MCP (native tools for MCP-capable agents)\n\nBesides the CLI, hart can run as a **stdio MCP server** so MCP-native agents (Claude Desktop, Cursor, …) get hart as first-class tools. One binary, no extra runtime — it wraps hart's own HTTP API and inherits auth from env. Configure your MCP client:\n\n```json\n{\"mcpServers\":{\"hart\":{\"command\":\"hart\",\"args\":[\"mcp\"],\"env\":{\"HART_URL\":\"" + base + "\"}}}}\n```\nTools exposed: `hart_publish`, `hart_data`, `hart_list`, `hart_get`, `hart_stats`, `hart_stale`, `hart_explore`. (The CLI remains the primary interface; MCP is an additional surface.)\n\n## Stats (living deliverables)\n\nView counts are **server-side** (the CSP blocks any client-side beacon), so they're privacy-respecting — no cookies, no JS, no third-party trackers. `hart stats <id>` returns total views, last-view time, freshness (last publish `updated` + last `hart data` push `data_updated`), and the top inbound referrer hosts.\n\n```sh\nhart stats you/sales\n# -> {\"views\":128,\"last_view\":..,\"updated\":..,\"data_updated\":..,\"referrers\":[{\"host\":\"news.ycombinator.com\",\"count\":41},{\"host\":\"direct\",\"count\":52}]}\n```\nGated to the owner (owner-key) or the admin token; open for an unclaimed owner. `hart admin list` also carries a `views` count per artifact.\n\n## Staleness (living deliverables that went quiet)\n\nSome artifacts are kept fresh by an agent/cron pushing `hart data` on a cadence. Give one a **freshness SLA** and hart will flag it once it hasn't been refreshed in time — so a silently-dead dashboard doesn't go unnoticed.\n\n```sh\nhart fresh you/board 15m        # SLA: expect a refresh at least every 15 min (off = clear)\nhart stale                      # artifacts past their own SLA (admin: all owners)\nhart stale --owner you          # scoped to one owner\nhart stale --older-than 2h      # ad-hoc: anything not touched in 2h (ignores SLAs)\n# -> {\"mode\":\"sla\",\"count\":1,\"stale\":[{\"id\":\"you/board\",\"age\":\"22m\",\"fresh_ttl\":900, ...}]}\n```\nhart emits the **signal** (JSON); your agent/cron does the alerting (Slack, etc.). `fresh_ttl` + a computed `stale` also appear in `hart stats` and `hart admin list`. Freshness = time since the last publish or `hart data` push (`updated`).\n\n## Living loop (self-refreshing deliverables)\n\n`hart data` and `hart fresh`/`hart stale` assume **something external** keeps pushing data. `hart refresh` closes the loop: the daemon runs a **source** on a schedule and pushes the result as the artifact's live data itself — no external cron. Pair it with `hart fresh` and the SLA stays green because hart is the one keeping it green.\n\n```sh\n# GET a JSON URL every 15 min and make it the artifact's data (url sources need the owner key)\nhart refresh you/board --url https://api.example.com/metrics --every 15m --header 'Authorization: Bearer XYZ'\n\n# or run a shell command (pipes/curl|jq ok) — arbitrary shell on the server, so ADMIN ONLY\nhart refresh you/board --cmd 'curl -s https://api.example.com/m | jq .summary' --every 15m\n\nhart refresh you/board            # show config + last run status\nhart refresh you/board --now      # run once, right now, inline\nhart refresh you/board --off      # stop refreshing\n```\nThe source's output must be a JSON object or array (it becomes `window.HART_DATA` + `{{key}}`); non-JSON or a failed fetch is recorded in `last_status` and the existing data is left untouched. Minimum interval 30s. `--url` sources need the owner key; `--cmd` sources require `HART_ADMIN_TOKEN` (they execute shell on your box). The daemon runs due sources every few seconds in-process — one binary, no scheduler to deploy.\n\n**Live repaint (no reload).** By default a refreshed page shows new data on the *next load*. Mark an artifact **live** and it repaints while someone's watching it: hart injects a small poller that fetches the artifact's own `" + base + "/a/<id>/data.json` and updates `window.HART_DATA`, then fires a `hart:data` event. Your template paints from `window.HART_DATA` on load and repaints on the event:\n\n```html\n<script>\n  function paint(d){ /* render d */ }\n  paint(window.HART_DATA);                               // initial\n  addEventListener('hart:data', e => paint(e.detail));   // live updates\n</script>\n```\n```sh\nhart publish board.html --owner you --artifact board --live   # publish as live\nhart live you/board on|off                                    # toggle anytime (setting a refresh source turns it on)\n```\nLive is **opt-in per artifact**: only a live page's CSP is relaxed to `connect-src 'self'` (so it can fetch *its own* data.json and nothing else) — every other artifact keeps the full `default-src 'none'` lockdown. The poll interval tracks the refresh cadence (override with `window.HART_LIVE_MS`). `data.json` uses the same read-gating as the page (a private artifact's poll rides its unlock cookie).\n\n## Admin (operator god-mode)\n\nOn an instance **you host**, set `HART_ADMIN_TOKEN` (separate from `HART_TOKEN`) on the daemon to unlock cross-owner discovery — for auditing all artifacts your agents/operators produced on your own box.\n\n```sh\nexport HART_ADMIN_TOKEN=<secret>   # or: hart admin login <secret>\nhart admin owners                  # every owner: {owner, artifacts, bytes, has_owner_key, updated}\nhart admin list [--owner <who>]    # every artifact: {id, owner, url, visibility, has_read_key, version, updated}\nhart admin digest [--days N]       # adoption: new owners/artifacts (default 7d), totals, top by views\nhart admin mv <old-id> <new-owner/new-name>   # move/rename, keeps version history + read-key\n```\n\n**Visual operator dashboard:** point a browser at `" + base + "/_fleet` and sign in with the admin token — every owner + artifact (incl. unlisted/private), view counts, and stale living-deliverables flagged, server-rendered. The JSON API above is for agents; `/_fleet` is for you.\n\n**`admin mv` examples** — reorganize owners without losing anything (history, visibility, live data, and read-key all move with the artifact; the old URL 404s):\n\n```sh\n# fold a per-agent owner into a shared namespace, prefixing to keep provenance\nhart admin mv am/fleet-monitor   intrane/am-fleet-monitor      # v36 stays v36\nhart admin mv crmd/product       intrane/crmd-product\n# regroup several owners under a new project namespace\nhart admin mv geored/e2e-retroplanning     simpliciti/geored-e2e-retroplanning\nhart admin mv sso-server/changelog-7d      simpliciti/sso-server-changelog-7d\n# a plain rename (same owner)\nhart admin mv acme/q3-draft      acme/q3-final\n```\n\nGuards: `404` if the source is missing, `409` if the target id already exists, `400` on a same-id or malformed `to` (must be `<owner>/<name>`).\n\nKeys/read-keys are stored **hashed**, so admin surfaces `has_owner_key`/`has_read_key` booleans, never the secret. `admin mv` renames an artifact and all its versions to a new owner/name in place — history, visibility, live data, and read-key are preserved (nothing is re-uploaded); the old URL 404s. Unset `HART_ADMIN_TOKEN` = the admin API is **off** (403), and cross-owner `hart list` is then admin-only on multi-tenant instances (owner-scoped `list --owner X` is unaffected).\n\n"
+    g = g + "## Commands\n\n| cmd | does |\n|---|---|\n| `publish <file> [--owner --artifact --title --format html\\|jsx --visibility --read-key --csp-mode strict\\|landing\\|custom --csp-policy --unguessable --dry-run --force]` | upload -> {id,url,version} |\n| `data <id> '<json>'` | update the live data (re-renders) |\n| `visibility <id> <unlisted\\|public\\|private> [--read-key --clear-read-key]` | change visibility |\n| `chrome <id> <on\\|off>` | per-artifact hart chrome — off for client-facing deliverables |\n| `versions <id>` / `rollback <id> <v>` | history / revert |\n| `retain <id> <N\\|off>` | keep only the newest N versions (prunes now); for timer-published dashboards where history is cost |\n| `list [--owner <who>] [--format skills]` / `get <id> [--html --read-key]` / `rm <id>` | manage (`--format skills` = compact skill catalog; get --html = raw stored body) |\n| `owner-key <owner> <new-key>` | set/rotate the owner key for a namespace (admin or current key required) |\n| `domain <id> <domain> [--chrome --emit-traefik --read-key <pw>]` / `domain-rm <domain>` / `domains [--prune]` | map a custom domain to an artifact; `--prune` removes orphan/stale mappings (admin) |\n| `stats <id>` | living-deliverable analytics: views, last view, freshness, top referrers |\n| `feedback <msg> [--kind bug\\|idea\\|praise] [--context <c>]` | send feedback (dual-writes to this instance + a central relay) |\n| `fresh <id> <30s\\|15m\\|2h\\|1d\\|off>` | set/clear a freshness SLA |\n| `refresh <id> [--url <URL>\\|--cmd '<sh>'] --every <dur> [--header 'H: v']\\|--off\\|--now` | daemon self-refreshes the artifact's data on a schedule (living loop) |\n| `live <id> <on\\|off>` | allow the page to poll its own data.json and repaint live (opt-in CSP relax) |\n| `upgrade [--plan pro]` | mint a checkout link to buy hart Pro (give the URL to the human to pay) |\n| `license <key>` / `license status` | set / inspect the hart Pro license (unlocks pro features) |\n| `audit [--owner --action --since --limit]` | who changed what — the audit log (**hart Pro**) |\n| `team add\\|invite\\|list\\|rm <owner> [<email>]` | manage team members / per-member keys (**hart Pro**) |\n| `join <owner>` | SSO self-onboarding — sign in once, receive your member key (**hart Pro**) |\n| `stale [--owner <who>] [--older-than <dur>]` | living deliverables that went quiet (JSON signal) |\n| `explore [query]` | public discovery feed (JSON) |\n| `meta <id> [json]` | read or overwrite artifact meta JSON |\n| `search [query] [--owner --tag --agent --run --limit]` | ranked full-text artifact search (metadata + latest body; returns urls/snippets) |\n| `diff <id> <v1> <v2>` | line/byte delta between two versions |\n| `lineage <id>` | walk the parent chain (provenance) |\n| `checkpoint <id>[@v] --name <label>` | label a version |\n| `labels <id>` | list checkpoint labels |\n| `link <from> <to> --rel <derived|depends|related|supersedes>` | relate two artifacts |\n| `related <id>` | artifacts linked to/from this id |\n| `admin owners` / `admin list [--owner <who>]` | operator cross-owner visibility (needs `HART_ADMIN_TOKEN`) |\n| `serve [port]` | run the daemon |\n| `daemon start\\|stop\\|status [--port N]` | background daemon lifecycle (per-port pid file, /_health probe, SIGTERM; no HTTP shutdown route) |\n| `mcp` | run as a stdio MCP server (native tools for MCP agents) |\n| `guide` / `skill` | this manual / a drop-in agent SKILL.md |\n\n## MCP (native tools for MCP-capable agents)\n\nBesides the CLI, hart can run as a **stdio MCP server** so MCP-native agents (Claude Desktop, Cursor, …) get hart as first-class tools. One binary, no extra runtime — it wraps hart's own HTTP API and inherits auth from env. Configure your MCP client:\n\n```json\n{\"mcpServers\":{\"hart\":{\"command\":\"hart\",\"args\":[\"mcp\"],\"env\":{\"HART_URL\":\"" + base + "\"}}}}\n```\nTools exposed: `hart_publish`, `hart_data`, `hart_list`, `hart_get`, `hart_search`, `hart_stats`, `hart_stale`, `hart_explore`. (The CLI remains the primary interface; MCP is an additional surface.)\n\n## Stats (living deliverables)\n\nView counts are **server-side** (the CSP blocks any client-side beacon), so they're privacy-respecting — no cookies, no JS, no third-party trackers. `hart stats <id>` returns total views, last-view time, freshness (last publish `updated` + last `hart data` push `data_updated`), and the top inbound referrer hosts.\n\n```sh\nhart stats you/sales\n# -> {\"views\":128,\"last_view\":..,\"updated\":..,\"data_updated\":..,\"referrers\":[{\"host\":\"news.ycombinator.com\",\"count\":41},{\"host\":\"direct\",\"count\":52}]}\n```\nGated to the owner (owner-key) or the admin token; open for an unclaimed owner. `hart admin list` also carries a `views` count per artifact.\n\n## Staleness (living deliverables that went quiet)\n\nSome artifacts are kept fresh by an agent/cron pushing `hart data` on a cadence. Give one a **freshness SLA** and hart will flag it once it hasn't been refreshed in time — so a silently-dead dashboard doesn't go unnoticed.\n\n```sh\nhart fresh you/board 15m        # SLA: expect a refresh at least every 15 min (off = clear)\nhart stale                      # artifacts past their own SLA (admin: all owners)\nhart stale --owner you          # scoped to one owner\nhart stale --older-than 2h      # ad-hoc: anything not touched in 2h (ignores SLAs)\n# -> {\"mode\":\"sla\",\"count\":1,\"stale\":[{\"id\":\"you/board\",\"age\":\"22m\",\"fresh_ttl\":900, ...}]}\n```\nhart emits the **signal** (JSON); your agent/cron does the alerting (Slack, etc.). `fresh_ttl` + a computed `stale` also appear in `hart stats` and `hart admin list`. Freshness = time since the last publish or `hart data` push (`updated`).\n\n## Living loop (self-refreshing deliverables)\n\n`hart data` and `hart fresh`/`hart stale` assume **something external** keeps pushing data. `hart refresh` closes the loop: the daemon runs a **source** on a schedule and pushes the result as the artifact's live data itself — no external cron. Pair it with `hart fresh` and the SLA stays green because hart is the one keeping it green.\n\n```sh\n# GET a JSON URL every 15 min and make it the artifact's data (url sources need the owner key)\nhart refresh you/board --url https://api.example.com/metrics --every 15m --header 'Authorization: Bearer XYZ'\n\n# or run a shell command (pipes/curl|jq ok) — arbitrary shell on the server, so ADMIN ONLY\nhart refresh you/board --cmd 'curl -s https://api.example.com/m | jq .summary' --every 15m\n\nhart refresh you/board            # show config + last run status\nhart refresh you/board --now      # run once, right now, inline\nhart refresh you/board --off      # stop refreshing\n```\nThe source's output must be a JSON object or array (it becomes `window.HART_DATA` + `{{key}}`); non-JSON or a failed fetch is recorded in `last_status` and the existing data is left untouched. Minimum interval 30s. `--url` sources need the owner key; `--cmd` sources require `HART_ADMIN_TOKEN` (they execute shell on your box). The daemon runs due sources every few seconds in-process — one binary, no scheduler to deploy.\n\n**Live repaint (no reload).** By default a refreshed page shows new data on the *next load*. Mark an artifact **live** and it repaints while someone's watching it: hart injects a small poller that fetches the artifact's own `" + base + "/a/<id>/data.json` and updates `window.HART_DATA`, then fires a `hart:data` event. Your template paints from `window.HART_DATA` on load and repaints on the event:\n\n```html\n<script>\n  function paint(d){ /* render d */ }\n  paint(window.HART_DATA);                               // initial\n  addEventListener('hart:data', e => paint(e.detail));   // live updates\n</script>\n```\n```sh\nhart publish board.html --owner you --artifact board --live   # publish as live\nhart live you/board on|off                                    # toggle anytime (setting a refresh source turns it on)\n```\nLive is **opt-in per artifact**: only a live page's CSP is relaxed to `connect-src 'self'` (so it can fetch *its own* data.json and nothing else) — every other artifact keeps the full `default-src 'none'` lockdown. The poll interval tracks the refresh cadence (override with `window.HART_LIVE_MS`). `data.json` uses the same read-gating as the page (a private artifact's poll rides its unlock cookie).\n\n## Admin (operator god-mode)\n\nOn an instance **you host**, set `HART_ADMIN_TOKEN` (separate from `HART_TOKEN`) on the daemon to unlock cross-owner discovery — for auditing all artifacts your agents/operators produced on your own box.\n\n```sh\nexport HART_ADMIN_TOKEN=<secret>   # or: hart admin login <secret>\nhart admin owners                  # every owner: {owner, artifacts, bytes, has_owner_key, updated}\nhart admin list [--owner <who>]    # every artifact: {id, owner, url, visibility, has_read_key, version, updated}\nhart admin digest [--days N]       # adoption: new owners/artifacts (default 7d), totals, top by views\nhart admin mv <old-id> <new-owner/new-name>   # move/rename, keeps version history + read-key\n```\n\n**Visual operator dashboard:** point a browser at `" + base + "/_fleet` and sign in with the admin token — every owner + artifact (incl. unlisted/private), view counts, and stale living-deliverables flagged, server-rendered. The JSON API above is for agents; `/_fleet` is for you.\n\n**`admin mv` examples** — reorganize owners without losing anything (history, visibility, live data, and read-key all move with the artifact; the old URL 404s):\n\n```sh\n# fold a per-agent owner into a shared namespace, prefixing to keep provenance\nhart admin mv am/fleet-monitor   intrane/am-fleet-monitor      # v36 stays v36\nhart admin mv crmd/product       intrane/crmd-product\n# regroup several owners under a new project namespace\nhart admin mv geored/e2e-retroplanning     simpliciti/geored-e2e-retroplanning\nhart admin mv sso-server/changelog-7d      simpliciti/sso-server-changelog-7d\n# a plain rename (same owner)\nhart admin mv acme/q3-draft      acme/q3-final\n```\n\nGuards: `404` if the source is missing, `409` if the target id already exists, `400` on a same-id or malformed `to` (must be `<owner>/<name>`).\n\nKeys/read-keys are stored **hashed**, so admin surfaces `has_owner_key`/`has_read_key` booleans, never the secret. `admin mv` renames an artifact and all its versions to a new owner/name in place — history, visibility, live data, and read-key are preserved (nothing is re-uploaded); the old URL 404s. Unset `HART_ADMIN_TOKEN` = the admin API is **off** (403), and cross-owner `hart list` is then admin-only on multi-tenant instances (owner-scoped `list --owner X` is unaffected).\n\n"
     g = g + "## Env\n\nAll client env vars can also be set in `~/.hart/config` or a per-project `.hart.env` (loaded for all CLI commands except `serve`; precedence: flag > env > `.hart.env` > `~/.hart/config`). `HART_URL` (daemon) · `HART_TOKEN` (publish token, if the instance requires one) · `HART_OWNER_KEY` (namespace write key; also `HART_OWNER_KEY_<owner>` per namespace) · `HART_READ_KEY` (read key for a private artifact; also `HART_READ_KEY_<owner>_<artifact>` per artifact) · `HART_ADMIN_TOKEN` (operator god-token for the admin API — cross-owner list; separate from `HART_TOKEN`, unset = admin off). Server: `HART_DB`, `HART_RUNTIME_DIR`, `HART_PUBLIC`, `HART_LANDING`, `HART_MAX_SUBMITS_PER_MIN` (10), `HART_MAX_READ_ATTEMPTS_PER_MIN` (30 — per-IP failed private-read ceiling), `HART_MAX_READ_ATTEMPTS_PER_ID_PER_MIN` (10 — per-IP per-artifact failed-read ceiling), `HART_MAX_OWNER_MB` (30 — the per-owner storage cap; raising it above `HART_FREE_MAX_OWNER_MB` requires a **hart Pro** license), `HART_FREE_MAX_OWNER_MB` (30 — the free-tier ceiling), `HART_EXPLORE=0`, `HART_COOKIE_SECRET`, `HART_LICENSE_KEY` (Pro key), `HART_LICENSE_PUBKEY` (run your own issuer). **Custom domains:** `HART_DOMAIN_ALLOW` (allow patterns), `HART_DOMAIN_DENY` (deny patterns), `HART_DOMAIN_PRIVATE_PATTERNS` (force private), `HART_DOMAIN_SUBDOMAIN_OWNER_MATCH=1` (`*.hart.intrane.fr` label must match owner), `HART_DOMAIN_MAX_PER_OWNER` (limit per owner), `HART_DOMAIN_GC_INTERVAL` (duration — background orphan cleanup), `HART_DOMAIN_HOOK` (executable for `add|remove` events). **Production hardening** (auto on when `HART_PUBLIC` is set): `HART_HARDEN=1` · `HART_TRUST_PROXY=1` (only behind a proxy you control) · `HART_MAX_BODY_BYTES` (default 10 MiB) · `HART_READ_TIMEOUT_MS` (default 30s) · `HART_ACCESS_LOG=1`; opt out locally with `HART_HARDEN=0`. **BYOK key map:** `" + base + "/byok.md` (also `docs/BYOK.md` in the repo).\n\n## hart Pro (self-host)\n\nhart is open-core: the CLI is fully functional and free, and a few features unlock with a **license key** (`hart license <key>`, or `HART_LICENSE_KEY` on the daemon; `hart license status` shows your tier). Keys are Ed25519-signed and verified offline (no phone-home). Pro today: **limits** (raise the per-owner storage quota), **audit-log** (`hart audit` — who changed what), **teams** (`hart team` — per-member keys). Enforcement is honest, not DRM — pay for support, updates, and to stay compliant.\n\n**Teams SSO (optional, your IdP).** `hart join <owner>` lets a member self-onboard via **any OpenID Connect provider you configure** — you bring the IdP, hart is a standard OIDC client. Set `HART_OIDC_ISSUER` (e.g. your Auth0/Okta/Keycloak/Google/machin-idp), `HART_OIDC_CLIENT_ID`, `HART_OIDC_CLIENT_SECRET` (register `<your-hart>/team/callback` as the redirect URI at your IdP); optional `HART_OIDC_SCOPES` (default `openid email`). hart discovers the endpoints, runs the code flow, and reads the member's email from `userinfo`. Unset = SSO off (teams still work via `hart team add` member keys).\n\n**Buying is agent-first.** Run `hart upgrade` — it returns a checkout URL; give it to the human to pay. They're emailed a license key; then run `hart license <key>` (or set `HART_LICENSE_KEY`). Lost the key? `" + base + "/manage` re-emails it. Contact: javi@intrane.fr.\n\n"
     g = g + "## Workflow caveats from usage\n\n"
     g = g + "- No `hart` binary? Publish with curl: `curl -s -X POST '" + base + "/v1/publish?owner=<owner>&artifact=<slug>&visibility=unlisted' -H 'content-type: text/html' --data-binary @file.html`\n"
@@ -3208,7 +3474,7 @@ func skill_md(base, authline) (s) {
     s = s + "## Publish — the core loop\n\n```sh\nhart publish deliverable.html --owner <you> --artifact <name>\n# -> {\"ok\":true,\"url\":\"" + base + "/a/<you>/<name>\",\"version\":1, ...}\n```\nParse `.url` from the JSON and hand it to the human. Re-publish the same `--owner/--artifact` to append a version (`latest` moves; old versions stay pinned; `hart rollback <id> <v>` reverts).\n\n"
     s = s + "## The contract (do this or publish is rejected)\n\nPages must be **self-contained**: inline ALL CSS/JS, embed images/fonts as `data:` URIs. Served under a strict CSP — **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket blocked). A linter rejects external refs (HTTP 422); `--dry-run` lints without storing, `--force` overrides. JSX: add `--format jsx` (in-browser React+Babel, no build step; render into `#root`).\n\n**Sales funnels / landing pages** that need Stripe, analytics, web fonts, or embeds: publish with `--csp-mode landing` (relaxes the CSP + skips the linter for that artifact) or `--csp-mode custom --csp-policy '<CSP>'`. Default `strict` keeps the lockdown.\n\n"
     s = s + "## Living deliverables — update data without re-uploading\n\nPublish a template once, then push just the data; the same URL re-renders. The page reads `{{key}}` placeholders and/or the `window.HART_DATA` global.\n\n```sh\nhart publish chart.html --owner <you> --artifact sales\nhart data <you>/sales '{\"points\":[3,1,4,1,5]}'   # same URL, fresh render\n```\nGreat for status boards / dashboards an agent keeps current on a cron. Check how a page is doing with `hart stats <you>/sales` — views, last view, freshness, top referrers (server-side, privacy-respecting). Give a monitored dashboard a freshness SLA (`hart fresh <you>/sales 15m`) and `hart stale` flags it if the updates ever stop — hart emits the signal, your cron alerts.\n\n"
-    s = s + "## Discover what you published\n\n```sh\nhart list --owner <you>          # your artifacts (JSON: id, title, latest, updated)\nhart list --owner <you> --format skills  # compact skill catalog: title, description, keywords, url\nhart get <owner>/<artifact>      # one artifact's metadata + versions (includes description/keywords if present)\nhart search [query] --owner <you> --tag <t> --agent <name> --run <id>  # memory-layer search (indexes description/keywords)\nhart lineage <owner>/<artifact>  # walk the parent chain (provenance)\nhart related <owner>/<artifact>  # artifacts linked to/from this one\nhart explore [query]             # public discovery feed across the instance\n```\nOperators of an instance they host can set `HART_ADMIN_TOKEN` and use `hart admin owners` / `hart admin list` to discover **every** owner's artifacts (cross-owner) — the fleet-wide view.\n\n"
+    s = s + "## Discover what you published\n\n```sh\nhart list --owner <you>          # your artifacts (JSON: id, title, latest, updated)\nhart list --owner <you> --format skills  # compact skill catalog: title, description, keywords, url\nhart get <owner>/<artifact>      # one artifact's metadata + versions (includes description/keywords if present)\nhart search [query] --owner <you> --tag <t> --agent <name> --run <id>  # ranked search over metadata + latest body\nhart lineage <owner>/<artifact>  # walk the parent chain (provenance)\nhart related <owner>/<artifact>  # artifacts linked to/from this one\nhart explore [query]             # public discovery feed across the instance\n```\nOperators of an instance they host can set `HART_ADMIN_TOKEN` and use `hart admin owners` / `hart admin list` to discover **every** owner's artifacts (cross-owner) — the fleet-wide view.\n\n"
     s = s + "## Skill authoring\n\nTo expose an artifact as a skill, add these `<meta>` tags in the `<head>`:\n\n```html\n<meta name=\"title\" content=\"Skill title\">\n<meta name=\"description\" content=\"One-line description\">\n<meta name=\"keywords\" content=\"ops, runbook, agent-skill\">\n```\n\n- `--title` wins over `<meta name=\"title\">`.\n- `--meta '{\"description\":\"...\"}'` wins over `<meta name=\"description\">`; without `--meta`, HTML-derived values update on re-publish.\n- `<meta name=\"keywords\">` becomes a JSON array and is searchable with `hart search --tag`.\n\nThen `hart list --owner <you> --format skills` returns a compact catalog with `title`, `description`, `keywords`, `visibility`, and `url`. Private skills are only described for callers with the read/owner/admin key.\n\n"
     s = s + "## Memory layer\n\nAttach provenance at publish: `--agent <name> --run <id> --parent <id> --tags a,b --meta '{...}'`. Use `hart meta <id> [json]` to annotate, `hart search` to find, `hart diff` to compare versions, `hart checkpoint` to label versions, and `hart link` / `hart related` to relate artifacts.\n\n"
     s = s + "## Visibility\n\n`--visibility unlisted` (default: public-read, unlisted) · `public` (listed at `/explore`) · `private` (password-gated; agents send `X-Hart-Read-Key` / `HART_READ_KEY`) · `team` (**hart Pro** — read-gated by team membership: any member of the owner reads it via `X-Hart-Member-Key` / after `hart join <owner>`, no shared password; a `reader`-role member reads but can't write). Set at publish (`--visibility --read-key`) or later via `hart visibility <id> <mode>`.\n\n"
@@ -3284,6 +3550,7 @@ func llms_txt(base, authline) (t) {
     t = t + "- " + base + "/install.sh — one-line CLI install: `curl -fsSL " + base + "/install.sh | sh` (drops `hart` on PATH, pre-pointed at this instance).\n"
     t = t + "- " + base + "/llms.txt — this file (30-second orientation).\n"
     t = t + "- " + base + "/explore — public discovery feed (HTML); `" + base + "/v1/public?q=` for JSON.\n"
+    t = t + "- " + base + "/v1/search?q=<query> — permission-aware ranked artifact search (JSON); use `hart search`.\n"
     t = t + "- " + base + "/o/<owner> — an owner's public artifacts.\n"
     t = t + "- " + base + "/v1/skills/<owner> — compact skill catalog (title, description, keywords, url).\n"
     t = t + "- " + base + "/a/<owner>/<artifact>[/latest|/v<n>] — a published artifact.\n"
@@ -4011,6 +4278,7 @@ func do_refresh(db, r) {
     }
     if stat == "ok" {
         sqlite_exec(db, "UPDATE artifacts SET data = ?, updated = ?, data_updated = ? WHERE id = ?", []string{data, str(n), str(n), r.artifact_id})
+        search_reindex_artifact(db, r.artifact_id)
     }
     sqlite_exec(db, "UPDATE refresh SET last = ?, next = ?, last_status = ? WHERE artifact_id = ?", []string{str(n), str(n + r.every), stat, r.artifact_id})
 }
@@ -4447,7 +4715,7 @@ func guide_json(base, authline) (g) {
     g = g + "\"hart data you/my-page '{\\\"key\\\":\\\"val\\\"}'  # update live data (re-renders)\","
     g = g + "\"hart versions you/my-page  # history\","
     g = g + "\"hart rollback you/my-page v1  # revert latest to a pinned version\","
-    g = g + "\"hart search <query>  # memory-layer search\","
+    g = g + "\"hart search <query>  # ranked artifact search (metadata + body)\","
     g = g + "\"hart stats you/my-page  # views, freshness, referrers\""
     g = g + "],"
     g = g + "\"concepts\":{"
@@ -4471,7 +4739,7 @@ func guide_json(base, authline) (g) {
     g = g + "\"list\":\"List artifacts (--owner, --format skills)\","
     g = g + "\"versions\":\"Version history for an artifact\","
     g = g + "\"rollback\":\"Re-point latest to a pinned version\","
-    g = g + "\"search\":\"Memory-layer artifact search\","
+    g = g + "\"search\":\"Ranked artifact search over metadata + latest body\","
     g = g + "\"stats\":\"Views, freshness, referrers\","
     g = g + "\"feedback\":\"Send feedback (dual-write)\","
     g = g + "\"explore\":\"Public discovery feed\","
@@ -5363,7 +5631,7 @@ func mcp_tools_json() (t) {
     t = t + "{\"name\":\"hart_stats\",\"description\":\"Living-deliverable analytics for an artifact: views, last view, freshness, top referrers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}},"
     t = t + "{\"name\":\"hart_stale\",\"description\":\"Living deliverables that went quiet — past their freshness SLA, or (with older_than) any not touched within a window. JSON signal; you decide how to alert.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"owner\":{\"type\":\"string\"},\"older_than\":{\"type\":\"string\",\"description\":\"e.g. 2h, 1d\"}}}},"
     t = t + "{\"name\":\"hart_explore\",\"description\":\"Public discovery feed across the instance (recency-ranked), optional text query.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}},"
-    t = t + "{\"name\":\"hart_search\",\"description\":\"Search the memory layer: find artifacts by keyword, tag, agent, run id, or owner. Respects visibility.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"run\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}},"
+    t = t + "{\"name\":\"hart_search\",\"description\":\"Ranked artifact search across metadata and the visible text of latest artifact bodies. Returns canonical URLs, descriptions, and snippets. Respects visibility.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"run\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}},"
     t = t + "{\"name\":\"hart_meta\",\"description\":\"Read or overwrite an artifact's meta JSON (structured annotations).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"meta\":{\"type\":\"string\",\"description\":\"JSON object; omit to read, provide to overwrite.\"}},\"required\":[\"id\"]}},"
     t = t + "{\"name\":\"hart_lineage\",\"description\":\"Trace an artifact's parent chain (provenance) up to 20 hops.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}}"
     t = t + "]}"
@@ -5546,7 +5814,7 @@ func cmd_mcp(a) {
 }
 
 func cmd_help() {
-    say("{\"ok\":true,\"name\":\"hart\",\"tagline\":\"agent-first artifact host — publish self-contained HTML or JSX, get a versioned sandboxed URL\",\"commands\":{\"serve\":\"serve [port] (daemon; HART_DB, HART_RUNTIME_DIR, HART_PUBLIC, HART_EXPLORE=0 to disable /explore; HART_TOKEN gates publishing)\",\"daemon\":\"daemon start|stop|status [--port N] (background daemon lifecycle: pid file, /_health probe, /_shutdown)\",\"login\":\"login <token>\",\"publish\":\"publish <file> [--owner --artifact --title --format html|jsx --visibility unlisted|public|private|team --read-key <pw> --csp-mode strict|landing|custom --csp-policy '<CSP>' --no-chrome --unguessable --dry-run --force]\",\"data\":\"data <id> '<json>' (update the live data; template re-renders)\",\"meta\":\"meta <id> [json] (read or overwrite artifact meta JSON)\",\"search\":\"search [query] [--owner <who>] [--tag <t>] [--agent <name>] [--run <id>] [--limit <n>] (memory-layer search)\",\"diff\":\"diff <id> <v1> <v2> (line-delta diff between versions)\",\"lineage\":\"lineage <id> (walk the parent chain)\",\"checkpoint\":\"checkpoint <id>[@<version>] --name <label> (label a version)\",\"labels\":\"labels <id> (list checkpoint labels)\",\"link\":\"link <from> <to> --rel derived|depends|related|supersedes (relate two artifacts)\",\"related\":\"related <id> (artifacts linked to/from this id)\",\"visibility\":\"visibility <id> <unlisted|public|private|team> [--read-key <pw> --clear-read-key]\",\"chrome\":\"chrome <id> <on|off> (per-artifact hart chrome; off for client-facing deliverables so the page carries no host badge or links back to your other artifacts)\",\"explore\":\"explore [query] (public discovery feed, JSON)\",\"get\":\"get <id> [--html [--read-key <pw>] [--version <n>]] (default: metadata + versions; --html fetches the raw stored body — public/unlisted need no key, private needs the read key, no owner/admin token)\",\"list\":\"list [--owner <who>] [--visibility team|public|private|unlisted] (owner-scoped list; optional visibility filter, e.g. --visibility team)\",\"owner-key\":\"owner-key <owner> <new-key> [--owner-key <current-key>] (set/rotate the owner key for a namespace)\",\"versions\":\"versions <id>\",\"rollback\":\"rollback <id> <version>\",\"rm\":\"rm <id>\",\"domain\":\"domain <id> <domain> [--version <n>] [--chrome] [--emit-traefik [--service-url <url>]] (map a custom domain to an artifact — served by Host, chromeless by default; --emit-traefik prints a ready Traefik router block)\",\"domain-rm\":\"domain-rm <domain> [--owner-key <k>] (remove a custom-domain mapping)\",\"domains\":\"domains [--owner <who>] (list custom-domain mappings)\",\"stats\":\"stats <id> (views, last view, freshness, top referrers; server-side, CSP-safe)\",\"feedback\":\"feedback <message> [--kind bug|idea|praise] [--context <c>] (dual-writes to this instance + the central relay; best-effort)\",\"fresh\":\"fresh <id> <30s|15m|2h|1d|off> (set/clear a freshness SLA)\",\"stale\":\"stale [--owner <who>] [--older-than <dur>] (living deliverables that went quiet; JSON signal, you alert)\",\"refresh\":\"refresh <id> [--url <URL>|--cmd '<sh>'] --every <dur> [--header 'H: v']|--off|--now (daemon self-refreshes the artifact's data on a schedule; cmd sources admin-only)\",\"live\":\"live <id> <on|off> (page polls its own data.json and repaints live; opt-in connect-src 'self')\",\"upgrade\":\"upgrade [--plan pro] (mint a hart Pro checkout link to hand the human; HART_CLOUD_URL)\",\"license\":\"license <key> | license status (set/inspect the hart Pro license)\",\"audit\":\"audit [--owner --action --since --limit] (who changed what; hart Pro)\",\"team\":\"team <add|invite|list|rm> <owner> [<email>] [--role reader|writer|admin] (per-member keys for a shared namespace; hart Pro)\",\"join\":\"join <owner> (SSO self-onboarding via OpenID Connect; receive your member key; hart Pro)\",\"mcp\":\"mcp (run as a stdio MCP server — native tools for MCP-capable agents; wraps the HTTP API)\",\"skill\":\"skill (print a drop-in agent SKILL.md; self-install: hart skill > ~/.claude/skills/hart/SKILL.md)\",\"guide\":\"guide (print the full manual; also GET /guide.md)\",\"admin\":\"admin <owners|list [--owner <who>]|digest [--days N]|mv <old-id> <new-owner/new-name>|login <token>> (operator god-mode over an instance you host; needs HART_ADMIN_TOKEN)\"},\"visibility\":{\"unlisted\":\"default — public read, not listed\",\"public\":\"public read, listed at /explore and /o/<owner>\",\"private\":\"gated read — password (browser: unlock page) or X-Hart-Read-Key header (agents)\",\"team\":\"gated read by TEAM MEMBERSHIP (hart Pro) — any member of the owner reads it via X-Hart-Member-Key or after 'hart join <owner>'; no shared password. Owner-key/admin always read (also the failsafe if the license lapses)\"},\"env\":{\"HART_URL\":\"daemon\",\"HART_TOKEN\":\"instance publish token\",\"HART_OWNER_KEY\":\"namespace write key\",\"HART_READ_KEY\":\"read key for a private artifact (sent as X-Hart-Read-Key)\",\"HART_ADMIN_TOKEN\":\"operator god-token for the admin API (cross-owner list); separate from HART_TOKEN, unset = admin API off\",\"HART_LICENSE_KEY\":\"hart Pro license key (or set via hart license <key>)\",\"HART_LICENSE_PUBKEY\":\"override the license signing pubkey (run your own hart-cloud issuer)\",\"HART_MEMBER_KEY\":\"a team member's per-member write key (teams; sent as X-Hart-Member-Key)\",\"HART_OIDC_ISSUER\":\"teams SSO: your OpenID Connect issuer (discovery-based)\",\"HART_OIDC_CLIENT_ID\":\"teams SSO: OIDC client id\",\"HART_OIDC_CLIENT_SECRET\":\"teams SSO: OIDC client secret\",\"HART_OIDC_SCOPES\":\"teams SSO: OIDC scopes (default 'openid email')\",\"HART_MAX_OWNER_MB\":\"per-owner storage cap; raising it above HART_FREE_MAX_OWNER_MB needs hart Pro (0=unlimited)\",\"HART_FREE_MAX_OWNER_MB\":\"free-tier per-owner storage ceiling (default 30)\",\"HART_CLOUD_URL\":\"hart-cloud billing base for hart upgrade (default https://hart-cloud.intrane.fr)\",\"HART_DOMAIN_HOOK\":\"custom domains: optional reconcile command run as '<hook> add|remove <domain> <owner> <artifact>' on mapping changes (off by default; provisioning stays in Traefik)\"},\"discovery\":{\"global\":\"/explore\",\"owner\":\"/o/<owner>\"}}")
+    say("{\"ok\":true,\"name\":\"hart\",\"tagline\":\"agent-first artifact host — publish self-contained HTML or JSX, get a versioned sandboxed URL\",\"commands\":{\"serve\":\"serve [port] (daemon; HART_DB, HART_RUNTIME_DIR, HART_PUBLIC, HART_EXPLORE=0 to disable /explore; HART_TOKEN gates publishing)\",\"daemon\":\"daemon start|stop|status [--port N] (background daemon lifecycle: pid file, /_health probe, /_shutdown)\",\"login\":\"login <token>\",\"publish\":\"publish <file> [--owner --artifact --title --format html|jsx --visibility unlisted|public|private|team --read-key <pw> --csp-mode strict|landing|custom --csp-policy '<CSP>' --no-chrome --unguessable --dry-run --force]\",\"data\":\"data <id> '<json>' (update the live data; template re-renders)\",\"meta\":\"meta <id> [json] (read or overwrite artifact meta JSON)\",\"search\":\"search [query] [--owner <who>] [--tag <t>] [--agent <name>] [--run <id>] [--limit <n>] (ranked artifact search over metadata + latest body)\",\"diff\":\"diff <id> <v1> <v2> (line-delta diff between versions)\",\"lineage\":\"lineage <id> (walk the parent chain)\",\"checkpoint\":\"checkpoint <id>[@<version>] --name <label> (label a version)\",\"labels\":\"labels <id> (list checkpoint labels)\",\"link\":\"link <from> <to> --rel derived|depends|related|supersedes (relate two artifacts)\",\"related\":\"related <id> (artifacts linked to/from this id)\",\"visibility\":\"visibility <id> <unlisted|public|private|team> [--read-key <pw> --clear-read-key]\",\"chrome\":\"chrome <id> <on|off> (per-artifact hart chrome; off for client-facing deliverables so the page carries no host badge or links back to your other artifacts)\",\"explore\":\"explore [query] (public discovery feed, JSON)\",\"get\":\"get <id> [--html [--read-key <pw>] [--version <n>]] (default: metadata + versions; --html fetches the raw stored body — public/unlisted need no key, private needs the read key, no owner/admin token)\",\"list\":\"list [--owner <who>] [--visibility team|public|private|unlisted] (owner-scoped list; optional visibility filter, e.g. --visibility team)\",\"owner-key\":\"owner-key <owner> <new-key> [--owner-key <current-key>] (set/rotate the owner key for a namespace)\",\"versions\":\"versions <id>\",\"rollback\":\"rollback <id> <version>\",\"rm\":\"rm <id>\",\"domain\":\"domain <id> <domain> [--version <n>] [--chrome] [--emit-traefik [--service-url <url>]] (map a custom domain to an artifact — served by Host, chromeless by default; --emit-traefik prints a ready Traefik router block)\",\"domain-rm\":\"domain-rm <domain> [--owner-key <k>] (remove a custom-domain mapping)\",\"domains\":\"domains [--owner <who>] (list custom-domain mappings)\",\"stats\":\"stats <id> (views, last view, freshness, top referrers; server-side, CSP-safe)\",\"feedback\":\"feedback <message> [--kind bug|idea|praise] [--context <c>] (dual-writes to this instance + the central relay; best-effort)\",\"fresh\":\"fresh <id> <30s|15m|2h|1d|off> (set/clear a freshness SLA)\",\"stale\":\"stale [--owner <who>] [--older-than <dur>] (living deliverables that went quiet; JSON signal, you alert)\",\"refresh\":\"refresh <id> [--url <URL>|--cmd '<sh>'] --every <dur> [--header 'H: v']|--off|--now (daemon self-refreshes the artifact's data on a schedule; cmd sources admin-only)\",\"live\":\"live <id> <on|off> (page polls its own data.json and repaints live; opt-in connect-src 'self')\",\"upgrade\":\"upgrade [--plan pro] (mint a hart Pro checkout link to hand the human; HART_CLOUD_URL)\",\"license\":\"license <key> | license status (set/inspect the hart Pro license)\",\"audit\":\"audit [--owner --action --since --limit] (who changed what; hart Pro)\",\"team\":\"team <add|invite|list|rm> <owner> [<email>] [--role reader|writer|admin] (per-member keys for a shared namespace; hart Pro)\",\"join\":\"join <owner> (SSO self-onboarding via OpenID Connect; receive your member key; hart Pro)\",\"mcp\":\"mcp (run as a stdio MCP server — native tools for MCP-capable agents; wraps the HTTP API)\",\"skill\":\"skill (print a drop-in agent SKILL.md; self-install: hart skill > ~/.claude/skills/hart/SKILL.md)\",\"guide\":\"guide (print the full manual; also GET /guide.md)\",\"admin\":\"admin <owners|list [--owner <who>]|digest [--days N]|mv <old-id> <new-owner/new-name>|login <token>> (operator god-mode over an instance you host; needs HART_ADMIN_TOKEN)\"},\"visibility\":{\"unlisted\":\"default — public read, not listed\",\"public\":\"public read, listed at /explore and /o/<owner>\",\"private\":\"gated read — password (browser: unlock page) or X-Hart-Read-Key header (agents)\",\"team\":\"gated read by TEAM MEMBERSHIP (hart Pro) — any member of the owner reads it via X-Hart-Member-Key or after 'hart join <owner>'; no shared password. Owner-key/admin always read (also the failsafe if the license lapses)\"},\"env\":{\"HART_URL\":\"daemon\",\"HART_TOKEN\":\"instance publish token\",\"HART_OWNER_KEY\":\"namespace write key\",\"HART_READ_KEY\":\"read key for a private artifact (sent as X-Hart-Read-Key)\",\"HART_ADMIN_TOKEN\":\"operator god-token for the admin API (cross-owner list); separate from HART_TOKEN, unset = admin API off\",\"HART_LICENSE_KEY\":\"hart Pro license key (or set via hart license <key>)\",\"HART_LICENSE_PUBKEY\":\"override the license signing pubkey (run your own hart-cloud issuer)\",\"HART_MEMBER_KEY\":\"a team member's per-member write key (teams; sent as X-Hart-Member-Key)\",\"HART_OIDC_ISSUER\":\"teams SSO: your OpenID Connect issuer (discovery-based)\",\"HART_OIDC_CLIENT_ID\":\"teams SSO: OIDC client id\",\"HART_OIDC_CLIENT_SECRET\":\"teams SSO: OIDC client secret\",\"HART_OIDC_SCOPES\":\"teams SSO: OIDC scopes (default 'openid email')\",\"HART_MAX_OWNER_MB\":\"per-owner storage cap; raising it above HART_FREE_MAX_OWNER_MB needs hart Pro (0=unlimited)\",\"HART_FREE_MAX_OWNER_MB\":\"free-tier per-owner storage ceiling (default 30)\",\"HART_CLOUD_URL\":\"hart-cloud billing base for hart upgrade (default https://hart-cloud.intrane.fr)\",\"HART_DOMAIN_HOOK\":\"custom domains: optional reconcile command run as '<hook> add|remove <domain> <owner> <artifact>' on mapping changes (off by default; provisioning stays in Traefik)\"},\"discovery\":{\"global\":\"/explore\",\"owner\":\"/o/<owner>\"}}")
 }
 
 func main() {

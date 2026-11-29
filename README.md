@@ -215,6 +215,12 @@ key, no owner/admin token) to re-serve it or deliver a gated download.
 Set with `--visibility` / `--read-key` at publish, or change later with `hart visibility <id>
 <mode>` (no new version).
 
+For agent-facing retrieval, `hart search [query]` is the fast discovery path: one ranked,
+permission-aware query across artifact metadata and the visible text of latest bodies. It returns
+canonical URLs, descriptions, and snippets instead of forcing owner-by-owner `hart list` scans.
+Use `--owner`, `--tag`, `--agent`, or `--run` to narrow it; on token-protected instances it uses the
+same `HART_TOKEN` as other management APIs.
+
 ## Ownership (write protection, even on a free instance)
 
 The first write to a new `--owner` claims it. Pass `--owner-key <secret>` (or `HART_OWNER_KEY` in env / `.hart.env` / `~/.hart/config`) to
@@ -238,6 +244,7 @@ Non-interactive and idempotent. `hart guide` prints the full manual.
 | `stats <id>` | living-deliverable analytics — views, last view, freshness, top referrers (server-side, CSP-safe) |
 | `fresh <id> <30s\|15m\|2h\|1d\|off>` / `stale [--owner <who>] [--older-than <dur>]` | freshness SLA + the staleness signal (JSON; your agent alerts) |
 | `explore [query]` | public discovery feed (JSON) |
+| `search [query] [--owner --tag --agent --run --limit]` | ranked artifact discovery over metadata + the latest body — returns urls, descriptions, snippets |
 | `admin owners` / `admin list [--owner <who>]` | operator cross-owner visibility (needs `HART_ADMIN_TOKEN`) |
 | `serve [port]` | run the hosting daemon |
 | `mcp` | run as a stdio MCP server (native tools for MCP-capable agents) |

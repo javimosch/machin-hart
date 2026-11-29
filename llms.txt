@@ -46,6 +46,7 @@ The examples below use the public demo instance at `https://hart.intrane.fr`; re
 - https://hart.intrane.fr/skill.md — a drop-in agent SKILL.md on the demo instance (self-install: `hart skill > ~/.claude/skills/hart/SKILL.md`). Also `hart skill` from any instance.
 - https://hart.intrane.fr/install.sh — one-line CLI install: `curl -fsSL https://hart.intrane.fr/install.sh | sh` (drops `hart` on PATH, pre-pointed at the demo instance).
 - https://hart.intrane.fr/explore — public discovery feed (HTML); `/v1/public?q=` for JSON.
+- https://hart.intrane.fr/v1/search?q=<query> — permission-aware ranked artifact search (JSON); use `hart search` from the CLI.
 - https://hart.intrane.fr/o/<owner> — an owner's public artifacts.
 - https://hart.intrane.fr/v1/skills/<owner> — compact skill catalog (title, description, keywords, url). Use `hart list --owner <who> --format skills`.
 - https://hart.intrane.fr/a/<owner>/<artifact>[/latest|/v<n>] — a published artifact.

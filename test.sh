@@ -106,7 +106,7 @@ echo "== visibility + gated read =="
 ./hart publish "$P" --owner acme --artifact secret --visibility private --read-key pw >/dev/null
 eq "private: no key -> 401 unlock" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/acme/secret")" "401"
 eq "private: correct key -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -H 'x-hart-read-key: pw' "$HART_URL/a/acme/secret")" "200"
-./hart publish "$P" --owner acme --artifact pub --visibility public >/dev/null
+./hart publish "$P" --owner acme --artifact pub --visibility public --title "Public hello" >/dev/null
 has "public artifact listed in explore" "$(./hart explore)" "acme/pub"
 
 echo "== server-side read-key fetch (#16 slice 3) =="
@@ -255,10 +255,12 @@ eq  "feedback: empty message -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -
 FBIG="$(python3 -c 'print("{\"message\":\"" + "x"*17000 + "\"}")')"
 eq  "feedback: oversized body -> 413" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/feedback" -H 'content-type: application/json' --data-binary "$FBIG")" "413"
 eq  "admin digest: no token -> 403" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/v1/admin/digest")" "403"
-MV=$(curl -s -H "$ADMH" -X POST "$HART_URL/v1/admin/mv?from=acme/pub&to=moved/pub")
+MV=$(curl -s -H "$ADMH" -X POST "$HART_URL/v1/admin/mv?from=acme/pub&to=moved/pubmoved")
 eq "admin mv ok" "$(echo "$MV" | jget ok)" "True"
 eq "moved: old id 404" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/acme/pub")" "404"
-eq "moved: new id 200" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/moved/pub")" "200"
+eq "moved: new id 200" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/moved/pubmoved")" "200"
+has "search: admin mv indexes the new id" "$(./hart search pubmoved --owner moved)" 'moved/pubmoved'
+eq "search: admin mv drops the old name" "$(./hart search pub --owner moved | jget count)" "0"
 
 echo "== MCP server =="
 MCP=$(printf '%s\n' \
@@ -444,6 +446,49 @@ has "memory: search filters by tag+agent" "$R" 'memo/child'
 R=$(./hart search --run run-abc)
 has "memory: search filters by run" "$R" 'memo/child'
 has "memory: search excludes private from results" "$(curl -s "$HART_URL/v1/search?q=secret")" '"count":0'
+
+# ranked full-text search (FTS5): body text, exact short acronyms, stemming/prefixes,
+# snippets/URLs, valid JSON for legacy rows, and freshness across index mutations.
+SF="$TMP/searchfind.html"; printf '<h1>Hidden lexicalxyzzy features</h1><p>MA raw list capability ledger opération</p><script>var x="scriptonlyxyzzy";</script>' > "$SF"
+./hart publish "$SF" --owner memo --artifact bodyfind --title "Neutral title" >/dev/null
+printf '<h1>features only</h1>' > "$TMP/partial.html"
+./hart publish "$TMP/partial.html" --owner memo --artifact partial --title "Partial" >/dev/null
+printf '<h1>machin dashboard karma</h1>' > "$TMP/noise.html"
+./hart publish "$TMP/noise.html" --owner memo --artifact noise --title "Noise" >/dev/null
+R=$(./hart search lexicalxyzzy --owner memo)
+has "search: body-only match" "$R" 'memo/bodyfind'
+eq "search: result has canonical url + snippet" "$(echo "$R" | python3 -c 'import json,sys; a=json.load(sys.stdin)["artifacts"][0]; print("ok" if a["url"].endswith("/a/memo/bodyfind") and "lexicalxyzzy" in a["snippet"] else "bad")' 2>/dev/null)" "ok"
+R=$(./hart search feats --owner memo)
+has "search: feats finds features" "$R" 'memo/bodyfind'
+eq "search: scripts/styles not indexed" "$(./hart search scriptonlyxyzzy --owner memo | jget count)" "0"
+printf '<img src="data:image/png;base64,dataurixyzzy"><h1>visible only</h1>' > "$TMP/datauri.html"
+./hart publish "$TMP/datauri.html" --owner memo --artifact datauri >/dev/null
+eq "search: data URIs/attributes not indexed" "$(./hart search dataurixyzzy --owner memo | jget count)" "0"
+R=$(./hart search ma --owner memo)
+has "search: short acronym matches exact token" "$R" 'memo/bodyfind'
+case "$R" in *memo/noise*) bad "search: ma does not substring-match machin";; *) ok "search: ma does not substring-match machin";; esac
+R=$(./hart search 'ma feats' --owner memo)
+eq "search: multi-token relevance ranks best hit first" "$(echo "$R" | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["id"])' 2>/dev/null)" "memo/bodyfind"
+R=$(./hart search 'MA raw list of feats!' --owner memo)
+eq "search: natural-language query ignores punctuation/stopwords" "$(echo "$R" | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["id"])' 2>/dev/null)" "memo/bodyfind"
+has "search: unicode terms preserved" "$(./hart search opération --owner memo)" 'memo/bodyfind'
+./hart data memo/bodyfind '{"livexyzzy":1}' >/dev/null
+has "search: data update reindexed" "$(./hart search livexyzzy --owner memo)" 'memo/bodyfind'
+./hart meta memo/bodyfind '{"searchmeta":"metaxyz"}' >/dev/null
+has "search: meta update reindexed" "$(./hart search metaxyz --owner memo)" 'memo/bodyfind'
+printf '<h1>oldroll token</h1>' > "$TMP/roll1.html"; printf '<h1>newroll token</h1>' > "$TMP/roll2.html"
+./hart publish "$TMP/roll1.html" --owner memo --artifact rollfind >/dev/null
+./hart publish "$TMP/roll2.html" --owner memo --artifact rollfind >/dev/null
+./hart rollback memo/rollfind 1 >/dev/null
+has "search: rollback indexes restored body" "$(./hart search oldroll --owner memo)" 'memo/rollfind'
+eq "search: rollback drops superseded body" "$(./hart search newroll --owner memo | jget count)" "0"
+printf '<h1>gonexyzzy</h1>' > "$TMP/gone.html"
+./hart publish "$TMP/gone.html" --owner memo --artifact gonefind >/dev/null
+./hart rm memo/gonefind >/dev/null
+eq "search: rm removes indexed body" "$(./hart search gonexyzzy --owner memo | jget count)" "0"
+sqlite3 "$HART_DB" "UPDATE artifacts SET meta='', tags='' WHERE id='memo/bodyfind'"
+R=$(./hart search bodyfind --owner memo)
+eq "search: legacy empty meta/tags emit valid JSON" "$(echo "$R" | python3 -c 'import json,sys; json.load(sys.stdin); print("ok")' 2>/dev/null)" "ok"
 # data with provenance
 R=$(./hart data memo/child '{"t":"LIVE"}' --agent claude-code --run run-xyz)
 has "memory: data push returns ok" "$R" '"ok":true'
@@ -575,6 +620,8 @@ has "skill: list --format skills" "$R" '"name":"skill"'
 has "skill: skills url" "$R" '/a/acme/skill"'
 R=$(./hart search --tag updated --owner acme)
 has "skill: search by extracted keyword" "$R" 'acme/skill'
+R=$(./hart search updated --owner acme)
+eq "search: result carries description+keywords" "$(echo "$R" | python3 -c 'import json,sys; a=json.load(sys.stdin)["artifacts"][0]; print("ok" if a["description"]=="Explicit meta wins." and "updated" in a["keywords"] else "bad")' 2>/dev/null)" "ok"
 
 # MCP tools
 
