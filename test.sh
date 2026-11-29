@@ -472,6 +472,14 @@ eq "search: multi-token relevance ranks best hit first" "$(echo "$R" | python3 -
 R=$(./hart search 'MA raw list of feats!' --owner memo)
 eq "search: natural-language query ignores punctuation/stopwords" "$(echo "$R" | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifacts"][0]["id"])' 2>/dev/null)" "memo/bodyfind"
 has "search: unicode terms preserved" "$(./hart search opération --owner memo)" 'memo/bodyfind'
+sqlite3 "$HART_DB" "DELETE FROM artifact_search; UPDATE search_index_state SET built = 0, cursor = 0 WHERE id = 1"
+i=0; R=""
+while [ $i -lt 30 ]; do
+  R=$(./hart search lexicalxyzzy --owner memo)
+  case "$R" in *'"engine":"fts5"'*memo/bodyfind*) break;; esac
+  i=$((i+1))
+done
+has "search: incremental backfill rebuilds legacy rows" "$R" 'memo/bodyfind'
 ./hart data memo/bodyfind '{"livexyzzy":1}' >/dev/null
 has "search: data update reindexed" "$(./hart search livexyzzy --owner memo)" 'memo/bodyfind'
 ./hart meta memo/bodyfind '{"searchmeta":"metaxyz"}' >/dev/null

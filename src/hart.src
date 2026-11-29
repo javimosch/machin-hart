@@ -35,6 +35,8 @@ type SkillRow struct { id string  owner string  name string  title string  visib
 type IdRow struct { id string }
 type SearchDocRow struct { id string  owner string  name string  title string  data string  meta string  agent string  run_id string  parent_id string  tags string  html string }
 type SearchHitRow struct { id string  owner string  name string  title string  latest int  data string  visibility string  read_key_hash string  created int  updated int  meta string  agent string  run_id string  parent_id string  tags string  snip string }
+type SearchStateRow struct { built int  cursor int }
+type BackfillRow struct { rid int  id string }
 
 // Foreign C functions for daemon plumbing (libc; no extra linking).
 extern "unistd" {
@@ -679,6 +681,7 @@ func search_remove_tag_block(html, tag) (out) {
 // search_html_text — strip markup, scripts, styles, comments/attributes and entities, then cap
 // the indexed text. Stripping attributes matters: inline data URIs must not swamp the index.
 func search_html_text(html) (t) {
+    if len(html) > 98304 { html = substr(html, 0, 98304) }
     t = search_remove_tag_block(html, "script")
     t = search_remove_tag_block(t, "style")
     t = regex_replace(t, "<[^>]*>", " ")
@@ -695,7 +698,7 @@ func search_delete(db, id) {
 // search_reindex_artifact — refresh one row from the artifact's latest version and live data.
 func search_reindex_artifact(db, id) {
     if search_fts_exists(db) == 0 { return }
-    rows := sqlite_query(db, "SELECT a.id AS id, a.owner AS owner, a.name AS name, a.title AS title, a.data AS data, a.meta AS meta, a.agent AS agent, a.run_id AS run_id, a.parent_id AS parent_id, a.tags AS tags, COALESCE(v.html,'') AS html FROM artifacts a LEFT JOIN versions v ON v.artifact_id = a.id AND v.version = a.latest WHERE a.id = ?", []string{id})
+    rows := sqlite_query(db, "SELECT a.id AS id, a.owner AS owner, a.name AS name, a.title AS title, substr(a.data,1,16384) AS data, a.meta AS meta, a.agent AS agent, a.run_id AS run_id, a.parent_id AS parent_id, a.tags AS tags, substr(COALESCE(v.html,''),1,98304) AS html FROM artifacts a LEFT JOIN versions v ON v.artifact_id = a.id AND v.version = a.latest WHERE a.id = ?", []string{id})
     ds := parse(rows, []SearchDocRow{})
     if len(ds) == 0 { search_delete(db, id); return }
     d := ds[0]
@@ -710,32 +713,58 @@ func search_reindex_artifact(db, id) {
     sqlite_exec(db, "INSERT INTO artifact_search(id, owner, name, title, metadata, body) VALUES(?,?,?,?,?,?)", []string{d.id, d.owner, d.name, title, metadata, body})
 }
 
-func search_reindex_all(db) {
+func search_index_status(db) (built, cursor) {
+    built = 0
+    cursor = 0
+    rows := sqlite_query(db, "SELECT built, cursor FROM search_index_state WHERE id = 1", []string{})
+    ss := parse(rows, []SearchStateRow{})
+    if len(ss) > 0 { built = ss[0].built; cursor = ss[0].cursor }
+}
+
+// search_fts_ready — the FTS table may exist before the incremental backfill finishes;
+// only complete indexes are authoritative enough for /v1/search.
+func search_fts_ready(db) (ok) {
+    ok = 0
+    built, _ := search_index_status(db)
+    if built > 0 { ok = 1 }
+}
+
+// search_backfill_batch — migrate large existing databases a few artifacts at a time.
+// opendb is reached by requests and by the 5s refresh loop, so the cursor advances without
+// blocking startup or one unlucky HTTP request; each refresh-loop arena releases its garbage.
+func search_backfill_batch(db, batch) {
     if search_fts_exists(db) == 0 { return }
-    sqlite_exec(db, "DELETE FROM artifact_search", []string{})
-    rows := sqlite_query(db, "SELECT id FROM artifacts", []string{})
-    ids := parse(rows, []IdRow{})
+    if batch <= 0 { batch = 5 }
+    sqlite_exec(db, "INSERT OR IGNORE INTO search_index_state(id, built, cursor) VALUES(1,0,0)", []string{})
+    built, cursor := search_index_status(db)
+    if built > 0 { return }
+    rows := sqlite_query(db, "SELECT rowid AS rid, id FROM artifacts WHERE rowid > ? ORDER BY rowid ASC LIMIT ?", []string{str(cursor), str(batch)})
+    bs := parse(rows, []BackfillRow{})
     i := 0
-    for i < len(ids) {
-        search_reindex_artifact(db, ids[i].id)
+    maxcur := cursor
+    for i < len(bs) {
+        search_reindex_artifact(db, bs[i].id)
+        if bs[i].rid > maxcur { maxcur = bs[i].rid }
+        sqlite_exec(db, "UPDATE search_index_state SET cursor = ? WHERE id = 1", []string{str(maxcur)})
         i = i + 1
+    }
+    if len(bs) < batch {
+        sqlite_exec(db, "DELETE FROM artifact_search WHERE id NOT IN (SELECT id FROM artifacts)", []string{})
+        sqlite_exec(db, "INSERT OR REPLACE INTO search_index_state(id, built, cursor) VALUES(1,?,?)", []string{str(now()), str(maxcur)})
     }
 }
 
-// search_setup — create/backfill the FTS index once. If FTS5 is unavailable the daemon keeps
-// serving and /v1/search falls back to the legacy metadata scan.
+// search_setup — create the FTS index schema, then advance the migration incrementally.
+// If FTS5 is unavailable the daemon keeps serving and /v1/search falls back to metadata scan.
 func search_setup(db) {
     if search_fts_exists(db) == 0 {
         rc := sqlite_exec(db, "CREATE VIRTUAL TABLE IF NOT EXISTS artifact_search USING fts5(id UNINDEXED, owner, name, title, metadata, body, tokenize='porter unicode61')", []string{})
         if rc != 0 { return }
     }
     if search_fts_exists(db) == 0 { return }
-    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS search_index_state(id INTEGER PRIMARY KEY, built INTEGER DEFAULT 0)", []string{})
-    rows := sqlite_query(db, "SELECT built FROM search_index_state WHERE id = 1", []string{})
-    if rows == "" || rows == "[]" {
-        search_reindex_all(db)
-        sqlite_exec(db, "INSERT OR REPLACE INTO search_index_state(id, built) VALUES(1,?)", []string{str(now())})
-    }
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS search_index_state(id INTEGER PRIMARY KEY, built INTEGER DEFAULT 0, cursor INTEGER DEFAULT 0)", []string{})
+    sqlite_exec(db, "ALTER TABLE search_index_state ADD COLUMN cursor INTEGER DEFAULT 0", []string{})
+    search_backfill_batch(db, 5)
 }
 
 // space_norm — collapse all whitespace to single spaces for query tokenization.
@@ -2548,7 +2577,7 @@ func h_search(req) (res) {
     fq := ""
     if q != "" { fq = fts_query(q) }
     sql := ""
-    if fq != "" && search_fts_exists(db) == 1 {
+    if fq != "" && search_fts_ready(db) == 1 {
         use_fts = 1
         sql = "SELECT a.id AS id, a.owner AS owner, a.name AS name, a.title AS title, a.latest AS latest, a.data AS data, a.visibility AS visibility, a.read_key_hash AS read_key_hash, a.created AS created, a.updated AS updated, a.meta AS meta, a.agent AS agent, a.run_id AS run_id, a.parent_id AS parent_id, a.tags AS tags, snippet(artifact_search, 5, '', '', ' … ', 18) AS snip FROM artifact_search JOIN artifacts a ON a.id = artifact_search.id WHERE artifact_search MATCH ?"
         args = append(args, fq)
