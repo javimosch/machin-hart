@@ -1,0 +1,24 @@
+# hart for Coolify (build pack: docker compose). Pulls a prebuilt image, so the
+# server builds nothing. To upgrade, change the tag to a commit the "image"
+# workflow has published, then redeploy.
+# Set these as environment variables on the application; none belong in git.
+services:
+  hart:
+    image: ghcr.io/javimosch/machin-hart:1925533
+    expose:
+      - '8799'
+    environment:
+      HART_PUBLIC: ${HART_PUBLIC:?set HART_PUBLIC to the public URL}
+      HART_TOKEN: ${HART_TOKEN:?set HART_TOKEN}
+      HART_ADMIN_TOKEN: ${HART_ADMIN_TOKEN:?set HART_ADMIN_TOKEN}
+      HART_COOKIE_SECRET: ${HART_COOKIE_SECRET:?set HART_COOKIE_SECRET}
+      HART_EXPLORE: ${HART_EXPLORE:-0}
+      # Without HART_TRUST_PROXY every caller behind the proxy shares one bucket.
+      HART_MAX_SUBMITS_PER_MIN: ${HART_MAX_SUBMITS_PER_MIN:-60}
+    volumes:
+      # The SQLite database and its WAL files: everything hart persists.
+      - hart-data:/data
+    restart: unless-stopped
+
+volumes:
+  hart-data:
