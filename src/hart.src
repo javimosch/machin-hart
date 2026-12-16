@@ -1863,6 +1863,7 @@ func unknown_params(keys, extra) (u) {
     i := 0
     for i < len(keys) {
         if in_list(ok, keys[i]) == 0 && in_list(extra, keys[i]) == 0 && in_list(u, keys[i]) == 0 { u = append(u, keys[i]) }
+        if len(u) >= 20 { return }   // cap: bounded work + bounded error body on hostile input
         i = i + 1
     }
 }
@@ -1926,6 +1927,57 @@ func unknown_param_resp(u) (res) {
 func enum_param_resp(param, val, accepted) (res) {
     res = response("400 Bad Request", "application/json", "{\"ok\":false,\"code\":\"invalid_param\",\"param\":\"" + param + "\",\"value\":\"" + jesc(val) + "\",\"error\":\"invalid " + param + " '" + jesc(val) + "' — nothing was published. Accepted values: " + jesc(join(accepted, ", ")) + "\",\"accepted\":" + str_list_json(accepted) + "}")
 }
+// all_vals — every value of `name` in a query/form string (not just the last)
+func all_vals(qs, name) (vals) {
+    vals = []string{}
+    parts := split(qs, "&")
+    i := 0
+    for i < len(parts) {
+        eq := index(parts[i], "=")
+        if eq > 0 {
+            if url_decode(substr(parts[i], 0, eq)) == name { vals = append(vals, url_decode(substr(parts[i], eq + 1, len(parts[i])))) }
+        }
+        i = i + 1
+    }
+}
+func enum_accepted(param) (a) {
+    a = []string{"unlisted", "public", "private", "team"}
+    if param == "csp_mode" { a = []string{"strict", "landing", "custom"} }
+    if param == "format" { a = []string{"html", "jsx"} }
+    if param == "dry_run" { a = []string{"1", "true", "0", "false"} }
+}
+// enum_bad — "" if every occurrence of every enum/flag param in qs is valid, else "param\x01value"
+func enum_bad(qs) (bad) {
+    bad = ""
+    ps := []string{"visibility", "csp_mode", "format", "dry", "dry_run", "dry-run"}
+    pi := 0
+    for pi < len(ps) {
+        vs := all_vals(qs, ps[pi])
+        vi := 0
+        for vi < len(vs) {
+            v := vs[vi]
+            okv := 1
+            if ps[pi] == "dry" || ps[pi] == "dry_run" || ps[pi] == "dry-run" {
+                okv = flag_valid(v)
+            } else {
+                okv = in_list(enum_accepted(ps[pi]), v)
+                if v == "" { okv = 1 }
+            }
+            if okv == 0 && bad == "" {
+                nm := ps[pi]
+                if has_prefix(nm, "dry") { nm = "dry_run" }
+                bad = nm + "\x01" + v
+            }
+            vi = vi + 1
+        }
+        pi = pi + 1
+    }
+}
+func enum_bad_resp(bad) (res) {
+    k := index(bad, "\x01")
+    pn := substr(bad, 0, k)
+    res = enum_param_resp(pn, substr(bad, k + 1, len(bad)), enum_accepted(pn))
+}
 func truthy_flag(v) (r) {
     r = 0
     if v == "1" || v == "true" { r = 1 }
@@ -1951,6 +2003,8 @@ func h_publish(req) (res) {
     if qpos >= 0 {
         uq := unknown_params(query_keys_of(substr(req.path, qpos + 1, len(req.path))), []string{})
         if len(uq) > 0 { sqlite_close(db); return unknown_param_resp(uq) }
+        eb := enum_bad(substr(req.path, qpos + 1, len(req.path)))
+        if eb != "" { sqlite_close(db); return enum_bad_resp(eb) }
     }
     if has_prefix(trim(body), "{") {
         uj := unknown_params(json_top_keys(trim(body)), []string{"html", "content", "body"})
@@ -1989,6 +2043,12 @@ func h_publish(req) (res) {
         jd1, _ := json_get(body, ".dry_run")
         jd2, _ := json_get(body, ".dry")
         jd3, _ := json_get(body, ".dry-run")
+        jd1 = unq(jd1)
+        jd2 = unq(jd2)
+        jd3 = unq(jd3)
+        if flag_valid(jd1) == 0 { sqlite_close(db); return enum_param_resp("dry_run", jd1, enum_accepted("dry_run")) }
+        if flag_valid(jd2) == 0 { sqlite_close(db); return enum_param_resp("dry_run", jd2, enum_accepted("dry_run")) }
+        if flag_valid(jd3) == 0 { sqlite_close(db); return enum_param_resp("dry_run", jd3, enum_accepted("dry_run")) }
         if truthy_flag(jd1) == 1 || truthy_flag(jd2) == 1 || truthy_flag(jd3) == 1 { extra = extra + "&dry=1" }
         if index(req.path, "?") < 0 { req.path = req.path + "?" + substr(extra, 1, len(extra)) } else { req.path = req.path + extra }
         body = b
@@ -2007,6 +2067,8 @@ func h_publish(req) (res) {
         }
         ufm := unknown_params(query_keys_of(body), []string{"html", "content", "body"})
         if len(ufm) > 0 { sqlite_close(db); return unknown_param_resp(ufm) }
+        efb := enum_bad(body)
+        if efb != "" { sqlite_close(db); return enum_bad_resp(efb) }
         extra := ""
         keys := []string{"owner", "artifact", "id", "title", "format", "visibility", "read_key", "csp_mode", "csp_policy", "agent", "run", "parent", "tags", "meta", "fresh"}
         i := 0

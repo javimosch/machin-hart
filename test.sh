@@ -857,6 +857,18 @@ has "JSON dry_run:true reports dry_run" "$R" '"dry_run":true'
 eq "JSON dry_run stores nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/dry2")" "404"
 eq "dry_run=maybe -> 400" "$(sp '?owner=strict&artifact=dry3&dry_run=maybe' | tail -1)" "400"
 eq "dry_run=0 publishes normally" "$(sp '?owner=strict&artifact=dry4&dry_run=0' | tail -1)" "200"
+eq "dup visibility bogus-then-public -> 400" "$(sp '?owner=strict&artifact=dup&visibility=bogus&visibility=public' | tail -1)" "400"
+eq "dup visibility public-then-bogus -> 400" "$(sp '?owner=strict&artifact=dup&visibility=public&visibility=bogus' | tail -1)" "400"
+eq "dup csp_mode bad-then-ok -> 400" "$(sp '?owner=strict&artifact=dup&csp_mode=x&csp_mode=strict' | tail -1)" "400"
+eq "JSON dry_run string yes -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish" -H 'content-type: application/json' -d '{"owner":"strict","artifact":"jd","dry_run":"yes","html":"<p>x</p>"}')" "400"
+for dv in '"1"' '"true"'; do
+  has "JSON dry_run $dv is a dry run" "$(curl -s -X POST "$HART_URL/v1/publish" -H 'content-type: application/json' -d "{\"owner\":\"strict\",\"artifact\":\"jd\",\"dry-run\":$dv,\"html\":\"<p>x</p>\"}")" '"dry_run":true'
+done
+eq "JSON string dry_run stores nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/jd")" "404"
+python3 -c 'import json;print(json.dumps({"k%d"%i:1 for i in range(5000)}|{"html":"<p>x</p>"}))' > "$TMP/manykeys.json"
+T0=$(date +%s)
+eq "5000 unknown JSON keys -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish" -H 'content-type: application/json' --data-binary @"$TMP/manykeys.json")" "400"
+[ $(( $(date +%s) - T0 )) -le 5 ] && ok "many unknown keys answered fast" || bad "many unknown keys slow"
 eq "CLI --dry-run stores nothing" "$(./hart publish "$P" --owner strict --artifact dry5 --dry-run | jget dry_run)" "True"
 eq "CLI dry-run artifact absent" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/dry5")" "404"
 eq "CLI full-flag publish still ok" "$(./hart publish "$P" --owner strict --artifact clifull --title T --format html --visibility public --fresh 1h --agent a --run r --tags x,y --meta '{"k":1}' --csp-mode strict --unguessable --live --no-chrome | jget ok)" "True"

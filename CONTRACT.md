@@ -67,6 +67,7 @@ downgrade to public-by-URL. Failures are `400` with a structured body and **noth
 - **Accepted params:** `owner artifact id title format visibility read_key csp_mode csp_policy agent
   run parent tags meta fresh unguessable force live no_chrome dry_run` (`dry` / `dry-run` are aliases
   of `dry_run`). JSON/form bodies additionally take `html` (or `content` / `body`) for the page.
+- **Extra params are rejected.** Clients sending params outside this list (e.g. `chrome=`, cache busters like `_=123`) get `400 unknown_param` with the accepted list. Every occurrence of a repeated enum/dry param is validated, not just the last.
 - **`dry_run`** (`1`/`true`; also `?dry=1`, `?dry-run=1`, JSON `{"dry_run":true}`) lints and returns
   `{ok, dry_run:true, would_block, bytes, lint}` without storing anything. Any other value than
   `0|1|true|false` is `400`.
