@@ -36,7 +36,7 @@ write protection uses `--owner-key` / `HART_OWNER_KEY`. See the **Which keys do 
 ## Build & verify
 
 ```sh
-./build.sh && ./test.sh   # full regression suite (~165 checks)
+./build.sh && ./test.sh   # full regression suite (~470 checks)
 ```
 
 Needs `machin` on PATH. `./runtime/fetch.sh` seeds the JSX runtime before first build.

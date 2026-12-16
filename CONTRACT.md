@@ -44,7 +44,9 @@ the default-deny CSP + no API cookies on the artifact path keep the blast radius
 | `network-ws` | **error** | `new WebSocket` |
 | `external-css` | warn | `<link rel="stylesheet" href="http…">` |
 | `external-import` | warn | `@import url(http…)` |
+| `external-img` | warn | `<img src="http…">` — will never load (`img-src data: blob:`); embed as a `data:` URI |
 | `external-asset` | warn | `src="http…"` |
+| `unclosed-tag` | warn | more opening than closing tags for `div span section ul ol table main header footer nav article button form script style` |
 
 **Errors block publish** (HTTP 422) — inline the offending resource, or pass `--force` to publish
 anyway (escape hatch; the page's external refs will simply fail under CSP). Warnings never block.
@@ -53,6 +55,21 @@ self-correct before shipping.
 
 *(The linter is a cheap substring scan — good enough to catch the common cases and teach the
 contract. A DOM-accurate pass is a later hardening step.)*
+
+**Content type is not trusted.** The body is classified by its content (must contain `<`, or be a
+JSON/form envelope), not by `Content-Type`: `application/octet-stream` with an HTML body is
+stored as HTML.
+
+**Full documents are unwrapped.** If you do submit `<!doctype><html><head><body>`, the daemon
+splits it instead of nesting: head content (meta/style/script) is hoisted into the wrapper head,
+the `<body …>` tag and `<html …>` attributes are kept, and the document `<title>` becomes the
+page title (an explicit `--title` / `meta name=title` still wins; a leading `<title>` in a
+fragment counts too).
+
+**Errors are JSON everywhere** — `{"ok":false,"error":…}` — including 404 pages and the 413 body
+cap (`{"ok":false,"error":"request body exceeds the limit of N bytes","limit_bytes":N}`).
+`GET /v1/artifacts/<owner>/<slug>` returns 404 for missing/deleted artifacts (never 403) and
+includes `visibility` and `has_read_key`.
 
 ## Strict parameters (`POST /v1/publish`)
 

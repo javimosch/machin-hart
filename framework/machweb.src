@@ -494,8 +494,8 @@ func machweb_handle(conn, handler) {
     req.remote = peer_addr(conn)
     // reject an over-cap body before dispatching (read_request_bytes stopped buffering it)
     if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
-        body := "request body exceeds the limit"
-        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+        body := "{\"ok\":false,\"error\":\"request body exceeds the limit of " + str(machweb_max_body) + " bytes\",\"limit_bytes\":" + str(machweb_max_body) + "}"
+        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
         write(conn, out)
         close(conn)
         if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
@@ -603,8 +603,8 @@ func machweb_handle_tls(fd, tls, handler) {
     req := parse_request_bytes(raw)
     req.remote = peer_addr(fd)
     if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
-        body := "request body exceeds the limit"
-        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+        body := "{\"ok\":false,\"error\":\"request body exceeds the limit of " + str(machweb_max_body) + " bytes\",\"limit_bytes\":" + str(machweb_max_body) + "}"
+        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
         tls_write(tls, out)
         tls_close(tls)
         if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }

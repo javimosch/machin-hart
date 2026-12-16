@@ -721,6 +721,9 @@ sleep 1
 kill -0 "$HSRV" 2>/dev/null || { echo "test: hardened daemon failed to boot"; cat "$TMP/harden.log"; exit 1; }
 BIG="$(python3 -c 'print("x"*200)')"
 eq "hardened daemon rejects oversized body (413)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$HPORT/v1/publish?owner=t&artifact=big" -H 'content-type: text/html' --data-binary "$BIG")" "413"
+R413=$(curl -s -X POST "http://127.0.0.1:$HPORT/v1/publish?owner=t&artifact=big" -H 'content-type: text/html' --data-binary "$BIG")
+has "413 is JSON naming the byte limit" "$R413" '"limit_bytes":100'
+has "413 JSON has ok:false" "$R413" '"ok":false'
 curl -s -o /dev/null "http://127.0.0.1:$HPORT/_health" >/dev/null
 has "hardened daemon emits JSON access log" "$(grep -q '"method"' "$TMP/harden.log" && echo yes || echo no)" "yes"
 kill "$HSRV" 2>/dev/null
@@ -920,6 +923,56 @@ eq "5000 unknown JSON keys -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -X 
 eq "CLI --dry-run stores nothing" "$(./hart publish "$P" --owner strict --artifact dry5 --dry-run | jget dry_run)" "True"
 eq "CLI dry-run artifact absent" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/dry5")" "404"
 eq "CLI full-flag publish still ok" "$(./hart publish "$P" --owner strict --artifact clifull --title T --format html --visibility public --fresh 1h --agent a --run r --tags x,y --meta '{"k":1}' --csp-mode strict --unguessable --live --no-chrome | jget ok)" "True"
+
+# ---- #40 lint/error polish ----
+pl() { curl -s -w '\n%{http_code}' -X POST "$HART_URL/v1/publish$1" -H "content-type: ${3:-text/html}" --data-binary "$2"; }
+R=$(pl '?owner=lint40&artifact=img&dry_run=1' '<img src="https://evil.example/x.png">')
+has "external <img> warns external-img" "$R" '"rule":"external-img"'
+has "external-img note says it will not load" "$R" 'will NOT load'
+R=$(pl '?owner=lint40&artifact=img2' '<p>ok</p><img src="https://evil.example/x.png">')
+has "external <img> still publishes (warn only)" "$R" '"ok":true'
+R=$(pl '?owner=lint40&artifact=unc&dry_run=1' '<html><body><div><span>unclosed')
+has "unclosed tags warn unclosed-tag" "$R" '"rule":"unclosed-tag"'
+has "unclosed-tag is warn, not blocking" "$R" '"would_block":false'
+R=$(pl '?owner=lint40&artifact=bal&dry_run=1' '<div><span>fine</span></div><ul><li>x</li></ul><script>var a=1</script>')
+case "$R" in *unclosed-tag*) bad "balanced markup has no unclosed-tag";; *) ok "balanced markup has no unclosed-tag";; esac
+R=$(pl '?owner=lint40&artifact=ct' '<p>octet</p>' application/octet-stream)
+has "wrong content-type: body is sniffed, still stored as html" "$R" '"ok":true'
+has "content-type octet-stream served as page" "$(curl -s "$HART_URL/a/lint40/ct")" '<p>octet</p>'
+pl '?owner=lint40&artifact=doc' '<!doctype html><html lang="fr" class="dark"><head><meta charset="utf-8"><title>My Doc Title</title><style>b{color:red}</style></head><body class="x"><p>docbody</p></body></html>' >/dev/null
+PG=$(curl -s "$HART_URL/a/lint40/doc")
+has "document title becomes wrapper <title>" "$PG" '<title>My Doc Title</title>'
+has "document body content kept" "$PG" '<p>docbody</p>'
+has "document head style hoisted" "$PG" '<style>b{color:red}</style>'
+has "body attrs preserved" "$PG" '<body class="x">'
+has "html attrs preserved" "$PG" 'class="dark"'
+eq "no nested doctype" "$(printf '%s' "$PG" | grep -io '<!doctype' | wc -l | tr -d ' ')" "1"
+eq "no nested <html>" "$(printf '%s' "$PG" | grep -io '<html' | wc -l | tr -d ' ')" "1"
+eq "single <title>" "$(printf '%s' "$PG" | grep -io '<title' | wc -l | tr -d ' ')" "1"
+pl '?owner=lint40&artifact=frag&title=Explicit' '<title>Inner</title><p>frag</p>' >/dev/null
+has "explicit title wins over document title" "$(curl -s "$HART_URL/a/lint40/frag")" '<title>Explicit</title>'
+pl '?owner=lint40&artifact=frag2' '<title>Inner Frag</title><p>frag</p>' >/dev/null
+has "leading <title> fragment titles the page" "$(curl -s "$HART_URL/a/lint40/frag2")" '<title>Inner Frag</title>'
+R=$(curl -s -w '\n%{http_code}' "$HART_URL/a/lint40/nope")
+eq "missing page 404" "$(echo "$R" | tail -1)" "404"
+has "missing page 404 is JSON" "$R" '"ok":false'
+R=$(curl -s -w '\n%{http_code}' "$HART_URL/nope-route")
+has "unknown route 404 is JSON" "$R" '"ok":false'
+curl -s -o /dev/null -X POST "$HART_URL/v1/publish?owner=lint40&artifact=priv&visibility=private&read_key=pw" -H 'content-type: text/html' --data-binary '<p>p</p>'
+R=$(curl -s -w '\n%{http_code}' "$HART_URL/v1/artifacts/lint40/priv")
+eq "private artifact API w/o key -> 403" "$(echo "$R" | tail -1)" "403"
+R=$(curl -s -w '\n%{http_code}' "$HART_URL/v1/artifacts/lint40/never-existed")
+eq "missing artifact API -> 404 (not 403)" "$(echo "$R" | tail -1)" "404"
+curl -s -o /dev/null -X DELETE "$HART_URL/v1/artifacts/lint40/priv?x=1" -H "$ADMH"
+curl -s -o /dev/null -X DELETE "$HART_URL/v1/artifacts/lint40/priv" -H "$ADMH"
+eq "deleted artifact API -> 404 (not 403)" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/v1/artifacts/lint40/priv")" "404"
+R=$(curl -s "$HART_URL/v1/artifacts/lint40/img2")
+has "artifact GET reports visibility" "$R" '"visibility":"unlisted"'
+has "artifact GET reports has_read_key false" "$R" '"has_read_key":false'
+curl -s -o /dev/null -X POST "$HART_URL/v1/publish?owner=lint40&artifact=priv2&visibility=private&read_key=pw" -H 'content-type: text/html' --data-binary '<p>p</p>'
+R=$(curl -s -H 'X-Hart-Read-Key: pw' "$HART_URL/v1/artifacts/lint40/priv2")
+has "private artifact GET reports visibility private" "$R" '"visibility":"private"'
+has "private artifact GET reports has_read_key true" "$R" '"has_read_key":true'
 
 echo
 echo "== $((PASS+FAIL)) checks: $PASS passed, $FAIL failed =="
