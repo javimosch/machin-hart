@@ -46,6 +46,7 @@ the default-deny CSP + no API cookies on the artifact path keep the blast radius
 | `external-import` | warn | `@import url(http…)` |
 | `external-img` | warn | `<img src="http…">` — will never load (`img-src data: blob:`); embed as a `data:` URI |
 | `external-asset` | warn | `src="http…"` |
+| `nested-document` | warn | body contains `<!doctype` or `<html` |
 | `unclosed-tag` | warn | more opening than closing tags for `div span section ul ol table main header footer nav article button form script style` |
 
 **Errors block publish** (HTTP 422) — inline the offending resource, or pass `--force` to publish
@@ -60,11 +61,12 @@ contract. A DOM-accurate pass is a later hardening step.)*
 JSON/form envelope), not by `Content-Type`: `application/octet-stream` with an HTML body is
 stored as HTML.
 
-**Full documents are unwrapped.** Only a body that *starts* with `<!doctype` or `<html` (after whitespace/comments) is treated as a document; fragments render exactly as submitted even if a script string contains `<html`/`<body`. If you do submit `<!doctype><html><head><body>`, the daemon
-splits it instead of nesting: head content (meta/style/script) is hoisted into the wrapper head,
-the `<body …>` tag and `<html …>` attributes are kept, content after `</body>` is appended, any further nested `<html>` stays in the body untouched, and the document `<title>` becomes the
-page title (an explicit `--title` / `meta name=title` still wins; a leading `<title>` in a
-fragment counts too).
+**Full documents are served nested.** A full `<!doctype><html><head><body>` document published as a
+body is placed inside the wrapper's `<body>` exactly as submitted (nothing is stripped or moved);
+browsers cope, but prefer submitting body content only. This raises the warn-only
+`nested-document` lint. The document's `<title>` is read (HTML untouched) and used as the page
+title unless an explicit `--title` / `meta name=title` is given; a leading `<title>` in a
+fragment counts too.
 
 **Errors are JSON everywhere** — `{"ok":false,"error":…}` — including 404 pages and the 413 body
 cap (`{"ok":false,"error":"request body exceeds the limit of N bytes","limit_bytes":N}`).

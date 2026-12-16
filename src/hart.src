@@ -3127,6 +3127,10 @@ func lint(html, mode) (report) {
     r2, b2 = lint_find(lc, "src=\"http", "warn", "external-asset", "external asset src — embed as a data: URI", r)
     r = r2
     r = lint_unclosed(lc, r)
+    if index(lc, "<!doctype") >= 0 || index(lc, "<html") >= 0 {
+        if r != "[" { r = r + "," }
+        r = r + "{\"level\":\"warn\",\"rule\":\"nested-document\",\"note\":\"full document submitted — hart wraps your body in its own skeleton, so it is served nested; submit just the body content\"}"
+    }
     report = r + "]"
 }
 
@@ -3277,86 +3281,6 @@ func h_artifact_html(db, req, id) (res) {
 // wrap stored content in a minimal doctype skeleton (the content itself carries inline
 // <title>/<style>/<script>, artifact-style) and serve under the strict CSP. Data is applied
 // two ways: {{key}} substitution in the markup + a window.HART_DATA global for scripts.
-// unwrap_doc — when the author submitted a full document (<!doctype>/<html>/<head>/<body>),
-// split it so the wrapper does not nest a second document inside <body>. Returns the html open
-// tag ("" = use ours), the head inner markup (title removed — the wrapper owns <title>), and
-// the body markup (with its own <body ...> open tag preserved). Fragments pass through.
-func unwrap_doc(html) (htag, headin, bodyout) {
-    htag = ""
-    headin = ""
-    bodyout = html
-    lc := to_lower(html)
-    if len(lc) != len(html) { return }
-    hp := index(lc, "<html")
-    bp := index(lc, "<body")
-    dp := index(lc, "<!doctype")
-    // only a document that really STARTS with <!doctype or <html (after whitespace/comments)
-    // is unwrapped; anything else (fragments, markup inside script strings) renders as-is.
-    lead := lc
-    for 1 == 1 {
-        lead = trim(lead)
-        if has_prefix(lead, "<!--") {
-            ce := index(lead, "-->")
-            if ce < 0 { return }
-            lead = substr(lead, ce + 3, len(lead))
-        } else { break }
-    }
-    if has_prefix(lead, "<!doctype") == false && has_prefix(lead, "<html") == false { return }
-    if hp >= 0 {
-        he := index(substr(html, hp, len(html)), ">")
-        if he >= 0 { htag = substr(html, hp, hp + he + 1) }
-        if htag != "" && index(to_lower(htag), "lang=") < 0 { htag = "<html lang=\"en\"" + substr(htag, 5, len(htag)) }
-    }
-    // head inner
-    p0 := index(lc, "<head")
-    p1 := index(lc, "</head>")
-    if p0 >= 0 && p1 > p0 {
-        ho := index(substr(html, p0, len(html)), ">")
-        if ho >= 0 && p0 + ho < p1 { headin = substr(html, p0 + ho + 1, p1) }
-    }
-    hl := to_lower(headin)
-    t0 := index(hl, "<title")
-    t1 := index(hl, "</title>")
-    if t0 >= 0 && t1 > t0 { headin = substr(headin, 0, t0) + substr(headin, t1 + 8, len(headin)) }
-    // body — conservative: unwrap only when it is provably safe, else serve untouched.
-    // Needs exactly one <body, at most one </body>, and no <script before the body tag (so no
-    // wrapper tag can hide inside a script string). Everything inside is kept byte-for-byte.
-    safe := 1
-    if bp < 0 { safe = 0 }
-    if len(split(lc, "<body")) != 2 { safe = 0 }
-    if len(split(lc, "</body>")) > 2 { safe = 0 }
-    if safe == 1 { if index(substr(lc, 0, bp), "<script") >= 0 { safe = 0 } }
-    if safe == 0 { htag = ""; headin = ""; bodyout = html; return }
-    rest := substr(html, bp, len(html))
-    be := index(to_lower(rest), "</body>")
-    if be >= 0 {
-        tail := substr(rest, be + 7, len(rest))
-        rest = substr(rest, 0, be)
-        tt := trim(tail)
-        if has_suffix(to_lower(tt), "</html>") {
-            tl := to_lower(tail)
-            k := len(tl) - 7
-            for k >= 0 {
-                if substr(tl, k, k + 7) == "</html>" { break }
-                k = k - 1
-            }
-            if k >= 0 { tail = substr(tail, 0, k) + substr(tail, k + 7, len(tail)) }
-        }
-        rest = rest + tail
-    } else {
-        tl := to_lower(trim(rest))
-        if has_suffix(tl, "</html>") {
-            k := len(rest) - 1
-            for k >= 0 {
-                if substr(to_lower(rest), k, k + 7) == "</html>" { break }
-                k = k - 1
-            }
-            if k >= 0 { rest = substr(rest, 0, k) + substr(rest, k + 7, len(rest)) }
-        }
-    }
-    bodyout = rest
-}
-
 func render_page(html, title, data, id, base, read_key, visibility, no_chrome) (page) {
     t := title
     if t == "" { t = "hart artifact" }
@@ -3369,14 +3293,11 @@ func render_page(html, title, data, id, base, read_key, visibility, no_chrome) (
         if len(dtg) > 1 { if trim(dtg[1]) != "" { t = trim(dtg[1]) } }
     }
     t = replace(replace(t, "<", "&lt;"), ">", "&gt;")
-    uh, uhead, ub := unwrap_doc(html)
-    if uh == "" { uh = "<html lang=\"en\">" }
-    if index(to_lower(ub), "<body") != 0 { ub = "<body>" + ub }
-    b := apply_template(ub, data)
+    b := apply_template(html, data)
     chrome_css := artifact_chrome_css()
     chrome_html := artifact_chrome_html(id, base, read_key, visibility)
     if no_chrome == 1 { chrome_css = ""; chrome_html = "" }   // custom-domain / raw mode (#16 slice 1)
-    page = "<!doctype html>" + uh + "<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + t + "</title>" + uhead + chrome_css + data_script(data) + "</head>" + b + chrome_html + "</body></html>"
+    page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + t + "</title>" + chrome_css + data_script(data) + "</head><body>" + b + chrome_html + "</body></html>"
 }
 
 // JSX: load the same-origin React + Babel runtime, then transform the agent's JSX with the
@@ -3871,7 +3792,7 @@ func guide_md(base, authline) (g) {
     g = g + "No `hart` binary? Every write is just an HTTP POST — you can curl it:\n\n"
     g = g + "```sh\ncurl -X POST '" + base + "/v1/publish?owner=you&artifact=my-page' \\\n  -H 'content-type: text/html' --data-binary @page.html\n\n# or one JSON call — any publish param may be a JSON field:\ncurl -X POST '" + base + "/v1/publish' -H 'content-type: application/json' \\\n  -d '{\"owner\":\"you\",\"artifact\":\"my-page\",\"html\":\"<!doctype html>...\"}'\n\n# or a form body — html carries the page, other fields behave like query params:\ncurl -X POST '" + base + "/v1/publish' --data-urlencode owner=you --data-urlencode artifact=my-page \\\n  --data-urlencode csp_mode=custom --data-urlencode 'csp_policy=default-src 'none'' \\\n  --data-urlencode html@page.html\n```\n\nThe body must be the page itself (raw HTML containing `<`, a JSON envelope, or a urlencoded form with an `html`/`content`/`body` field). Bodies that are neither — bare params, `{}` — are rejected 422. `format=jsx` payloads and `force=1` are exempt.\n\n**Params are strict:** an unknown param name (e.g. `visibilty`) or an invalid `visibility` / `csp_mode` / `format` value is `400` (`code` `unknown_param` / `invalid_param`, naming the param and the accepted set) and nothing is stored. Accepted: `owner artifact id title format visibility read_key csp_mode csp_policy agent run parent tags meta fresh unguessable force live no_chrome dry_run`. `dry_run=1` (query, JSON field or form field; aliases `dry`, `dry-run`) lints and returns `{dry_run:true,would_block,lint}` without storing.\n\n"
     g = g + "## Self-host in 30s\n\n```sh\ngit clone https://github.com/javimosch/machin-hart && cd machin-hart\n./runtime/fetch.sh          # seed the JSX runtime (react/babel)\n./build.sh                  # needs `machin` on PATH -> ./hart\n./hart serve 8799 &         # free/open by default\n```\nFor a private instance set `HART_TOKEN=<secret>` (gates publishing and management, not reading by link; details in /byok.md); expose publicly behind any reverse proxy and set `HART_PUBLIC=https://your.domain`.\n\n"
-    g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing. Warn-only rules: `external-img` (an external `<img src>` can never load under `img-src data: blob:`), `external-css`, `external-import`, `external-asset`, `unclosed-tag` (unbalanced markup). The body is detected by content, not `Content-Type`. A body that STARTS with `<!doctype`/`<html` is unwrapped; fragments are untouched (head hoisted, its `<title>` becomes the page title) instead of nested. Errors are JSON everywhere (413 names `limit_bytes`); `GET /v1/artifacts/<id>` includes `visibility` and `has_read_key`.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
+    g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing. Warn-only rules: `external-img` (an external `<img src>` can never load under `img-src data: blob:`), `external-css`, `external-import`, `external-asset`, `unclosed-tag` (unbalanced markup). The body is detected by content, not `Content-Type`. A full `<!doctype><html>` document is served nested inside the wrapper body, exactly as submitted (warn-only `nested-document` lint); its `<title>` is read as the page title without altering the HTML. Errors are JSON everywhere (413 names `limit_bytes`); `GET /v1/artifacts/<id>` includes `visibility` and `has_read_key`.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
     g = g + "## Versioning\n\nRe-publishing the same `--owner/--artifact` appends a version; `latest` tracks newest, old versions are immutably pinned.\n- `" + base + "/a/<owner>/<artifact>` or `/latest` -> newest\n- `.../v<n>` -> a pinned version\n- `hart rollback <id> <v>` re-points latest (non-destructive)\n\n"
     g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n**`POST /v1/data` (curl, no binary)** — `curl -X POST \"" + base + "/v1/data?owner=you&artifact=sales\" -H 'content-type: application/json' --data-binary '{\"points\":[3,1,4,1,5]}'` (add `-H 'authorization: Bearer $HART_TOKEN'` / `-H 'x-hart-owner-key: ...'` on locked instances; or `?id=you/sales`). The body must be valid JSON, top-level object or array — otherwise **422 `invalid_json`** and nothing is stored. Success: `{\"ok\":true,\"id\":...,\"data_bytes\":N,\"url\":...}`; unknown artifact 404.\n\n**Safety:** `{{key}}` values are HTML-escaped by default; use `{{{key}}}` only to deliberately inject trusted raw HTML. `window.HART_DATA` is serialized `</script>`-safe (`<`, `>`, `&`, U+2028/9 become `\\uXXXX` escapes — same JSON when parsed). **Data and versions:** the newest version tracks data pushes; publishing a new version snapshots the data it ships with, and older pinned `/v<n>` keep the data they had (data pushes never change them; after a rollback, `latest` serves that older version's own frozen data). `{{key}}` also escapes space, `=` and backtick, but URL attributes like `href=\"{{u}}\"` are not sanitized. `/data.json` is always the live data of the artifact.\n\n"
     g = g + "## Visibility\n\n- **unlisted** (default) — public read, not listed\n- **public** — public read + listed at `/explore` and `/o/<owner>` (`hart explore [q]`)\n- **private** — gated read: browsers get an unlock page (password -> signed cookie); agents send `X-Hart-Read-Key` (`HART_READ_KEY`). **Requires `--read-key`**: a private publish without one is refused (422 `private_requires_read_key`).\n- **team** (hart Pro) — gated read by **team membership**, not a password: any member of the owner reads it with their `X-Hart-Member-Key` (from `hart team invite` / `hart join <owner>`). No shared secret. Owner-key/admin always read (also the failsafe if the license lapses). Add members with `hart team invite <owner> <email> --role reader|writer` — a `reader` can read team artifacts but never write. Group harts within a team with `--tag`, and list them with `hart list --owner <owner> --visibility team`. In a browser, a member visits the artifact and clicks **Sign in with your team** (OIDC via `/team/signin`) to get a read-scoped session cookie — no header needed.\n\nSet with `--visibility` / `--read-key` at publish, or `hart visibility <id> <mode>` later.\n\n"

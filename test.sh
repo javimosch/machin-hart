@@ -943,12 +943,6 @@ pl '?owner=lint40&artifact=doc' '<!doctype html><html lang="fr" class="dark"><he
 PG=$(curl -s "$HART_URL/a/lint40/doc")
 has "document title becomes wrapper <title>" "$PG" '<title>My Doc Title</title>'
 has "document body content kept" "$PG" '<p>docbody</p>'
-has "document head style hoisted" "$PG" '<style>b{color:red}</style>'
-has "body attrs preserved" "$PG" '<body class="x">'
-has "html attrs preserved" "$PG" 'class="dark"'
-eq "no nested doctype" "$(printf '%s' "$PG" | grep -io '<!doctype' | wc -l | tr -d ' ')" "1"
-eq "no nested <html>" "$(printf '%s' "$PG" | grep -io '<html' | wc -l | tr -d ' ')" "1"
-eq "single <title>" "$(printf '%s' "$PG" | grep -io '<title' | wc -l | tr -d ' ')" "1"
 pl '?owner=lint40&artifact=frag&title=Explicit' '<title>Inner</title><p>frag</p>' >/dev/null
 has "explicit title wins over document title" "$(curl -s "$HART_URL/a/lint40/frag")" '<title>Explicit</title>'
 pl '?owner=lint40&artifact=frag2' '<title>Inner Frag</title><p>frag</p>' >/dev/null
@@ -974,35 +968,18 @@ R=$(curl -s -H 'X-Hart-Read-Key: pw' "$HART_URL/v1/artifacts/lint40/priv2")
 has "private artifact GET reports visibility private" "$R" '"visibility":"private"'
 has "private artifact GET reports has_read_key true" "$R" '"has_read_key":true'
 
-# unwrap gating + title escaping (#40 review)
+# nested documents are served byte-for-byte (#40)
+pl '?owner=lint40&artifact=j1' '<!doctype html><html><head></head><body><script>var x="</body>";</script><p>REST</p></body></html>' >/dev/null
+has "full doc served as submitted" "$(curl -s "$HART_URL/a/lint40/j1")" '<body><script>var x="</body>";</script><p>REST</p></body></html>'
+has "full doc lints nested-document" "$(pl '?owner=lint40&artifact=j1&dry_run=1' '<!doctype html><html><body>x</body></html>')" '"rule":"nested-document"'
 pl '?owner=lint40&artifact=h1' '<h1>Keep</h1><script>document.write("<html><body>x")</script>' >/dev/null
-PG=$(curl -s "$HART_URL/a/lint40/h1")
-has "fragment with <html in script keeps h1" "$PG" '<h1>Keep</h1><script>document.write('
-pl '?owner=lint40&artifact=h2' '<div>hello</div><script>var s="<body"; x</script><p>tail</p>' >/dev/null
-PG=$(curl -s "$HART_URL/a/lint40/h2")
-has "fragment with <body in script keeps div" "$PG" '<div>hello</div><script>var s="<body"; x</script><p>tail</p>'
-pl '?owner=lint40&artifact=h3' '<!doctype html><html><head></head><body><p>a</p></body></html><script>var tailjs=1</script>' >/dev/null
-has "content after </body> kept" "$(curl -s "$HART_URL/a/lint40/h3")" '<script>var tailjs=1</script>'
-pl '?owner=lint40&artifact=h4' '<!-- c --><!doctype html><html><body><p>cm</p></body></html>' >/dev/null
-PG=$(curl -s "$HART_URL/a/lint40/h4")
-eq "leading comment doc unwrapped" "$(printf '%s' "$PG" | grep -io '<!doctype' | wc -l | tr -d ' ')" "1"
+has "fragment untouched" "$(curl -s "$HART_URL/a/lint40/h1")" '<h1>Keep</h1><script>document.write('
 pl '?owner=lint40&artifact=ttl&visibility=public&title=Official:%20security%20%22q%22%20%26%20%3Ez%20%3Cb%3E' '<p>x</p>' >/dev/null
 for U in /explore /o/lint40; do
   GP=$(curl -s "$HART_URL$U")
   has "$U escapes title" "$GP" 'Official: security &quot;q&quot; &amp; &gt;z &lt;b&gt;'
 done
 
-# unwrap is content-preserving (#40 re-review)
-pl '?owner=lint40&artifact=j1' '<!doctype html><html><head></head><body><script>var x="</body>";</script><p>REST</p></body></html>' >/dev/null
-has "</body> in JS string kept" "$(curl -s "$HART_URL/a/lint40/j1")" '<script>var x="</body>";</script><p>REST</p>'
-pl '?owner=lint40&artifact=j2' '<!doctype html><html><head></head><body><script>var a="<body>"</script><p>R2</p></body></html>' >/dev/null
-has "<body> in JS string kept" "$(curl -s "$HART_URL/a/lint40/j2")" '<script>var a="<body>"</script><p>R2</p>'
-pl '?owner=lint40&artifact=j3' '<!doctype html><html><head></head><body><p>one</p></body><body><p>two</p></body></html>' >/dev/null
-PG=$(curl -s "$HART_URL/a/lint40/j3")
-has "two bodies: first kept" "$PG" '<p>one</p>'
-has "two bodies: second kept" "$PG" '<p>two</p>'
-pl '?owner=lint40&artifact=j4' '<!doctype html><html><head></head><body><p>a</p></body></html><script>var z="</html>"</script>' >/dev/null
-has "content after </body></html> kept" "$(curl -s "$HART_URL/a/lint40/j4")" '<script>var z="</html>"</script>'
 
 echo
 echo "== $((PASS+FAIL)) checks: $PASS passed, $FAIL failed =="
