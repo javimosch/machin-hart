@@ -1390,12 +1390,20 @@ func valid_id(id) (ok) {
 func invalid_id_json() (s) { s = "{\"ok\":false,\"error\":\"invalid id — use owner/artifact (lowercase alnum and hyphens)\"}" }
 
 // invalid_owner_json / invalid_artifact_json — consistent 400 bodies for rejected slugs (daemon).
-func invalid_owner_json() (s) { s = "{\"ok\":false,\"error\":\"invalid owner — use letters, digits, or hyphens\"}" }
-func invalid_artifact_json() (s) { s = "{\"ok\":false,\"error\":\"invalid artifact — use letters, digits, or hyphens\"}" }
+func invalid_owner_json() (s) { s = "{\"ok\":false,\"error\":\"invalid owner — use lowercase letters, digits, or single hyphens\",\"param\":\"owner\",\"pattern\":\"^[a-z0-9]+(-[a-z0-9]+)*$\"}" }
+func invalid_artifact_json() (s) { s = "{\"ok\":false,\"error\":\"invalid artifact — use lowercase letters, digits, or single hyphens\",\"param\":\"artifact\",\"pattern\":\"^[a-z0-9]+(-[a-z0-9]+)*$\"}" }
 
-// reject_bad_slug — 1 if raw was provided but slugify emptied it, or raw has edge hyphens
-// (slugify strips trailing dashes; reject early so callers can't sneak `-foo` / `foo-` past slugify).
+// reject_bad_slug — 1 if raw was provided but is not already canonical, i.e. raw != slugify(raw).
+// Names are never silently rewritten (Bad_Slug! used to land on bad-slug and collide): accepted
+// pattern is ^[a-z0-9]+(-[a-z0-9]+)*$ (lowercase alnum, single inner hyphens).
 func reject_bad_slug(raw) (bad) {
+    bad = 0
+    if raw == "" { return }
+    if slugify(raw) != raw { bad = 1 }
+}
+
+// reject_bad_label — lenient legacy check for version labels (still slugified, not an id part).
+func reject_bad_label(raw) (bad) {
     bad = 0
     if raw == "" { return }
     if slugify(raw) == "" { bad = 1; return }
@@ -1416,7 +1424,7 @@ func require_valid_id(id) {
 // require_owner_slug — CLI-side guard for --owner / --artifact flags.
 func require_owner_slug(raw, label) (out) {
     out = slugify(raw)
-    if raw != "" && reject_bad_slug(raw) == 1 { die(80, "invalid " + label + " — use letters, digits, or hyphens (no leading/trailing hyphen)") }
+    if raw != "" && reject_bad_slug(raw) == 1 { die(80, "invalid " + label + " — use lowercase letters, digits, or single hyphens, pattern ^[a-z0-9]+(-[a-z0-9]+)*$") }
 }
 
 // require_mv_to — CLI-side guard for admin mv destination (owner/name).
@@ -2967,7 +2975,7 @@ func h_checkpoint(req) (res) {
     if ver <= 0 { ver = ars[0].latest }
     label := query(req, "label")
     if label == "" { label = "checkpoint" }
-    if reject_bad_slug(label) == 1 { sqlite_close(db); return response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid label — use letters, digits, or hyphens\"}") }
+    if reject_bad_label(label) == 1 { sqlite_close(db); return response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid label — use letters, digits, or hyphens\"}") }
     slab := slugify(label)
     sqlite_exec(db, "INSERT OR REPLACE INTO version_labels(artifact_id, version, label, created) VALUES(?,?,?,?)", []string{id, str(ver), slab, str(now())})
     sqlite_close(db)
@@ -6008,8 +6016,8 @@ func mcp_tools_call(line, id) {
         if html == "" { mcp_content(id, "hart_publish: 'html' is required", 1); return }
         ow := json_field(line, ap + "owner", "")
         ar := json_field(line, ap + "artifact", "")
-        if ow != "" && reject_bad_slug(ow) == 1 { mcp_content(id, "hart_publish: invalid owner — use letters, digits, or hyphens (no leading/trailing hyphen)", 1); return }
-        if ar != "" && reject_bad_slug(ar) == 1 { mcp_content(id, "hart_publish: invalid artifact — use letters, digits, or hyphens (no leading/trailing hyphen)", 1); return }
+        if ow != "" && reject_bad_slug(ow) == 1 { mcp_content(id, "hart_publish: invalid owner — use lowercase letters, digits, or single hyphens, pattern ^[a-z0-9]+(-[a-z0-9]+)*$", 1); return }
+        if ar != "" && reject_bad_slug(ar) == 1 { mcp_content(id, "hart_publish: invalid artifact — use lowercase letters, digits, or single hyphens, pattern ^[a-z0-9]+(-[a-z0-9]+)*$", 1); return }
         if ow != "" && ar != "" && valid_id(slugify(ow) + "/" + slugify(ar)) == 0 { mcp_content(id, "hart_publish: invalid id — use owner/artifact (lowercase alnum and hyphens, no ..)", 1); return }
         url := hart_url() + "/v1/publish?format=" + url_encode(json_field(line, ap + "format", "html"))
         if ow != "" { url = url + "&owner=" + url_encode(ow) }
@@ -6046,7 +6054,7 @@ func mcp_tools_call(line, id) {
         fmt := json_field(line, ap + "format", "")
         url := hart_url() + "/v1/artifacts"
         if ow != "" {
-            if reject_bad_slug(ow) == 1 { mcp_content(id, "hart_list: invalid owner — use letters, digits, or hyphens (no leading/trailing hyphen)", 1); return }
+            if reject_bad_slug(ow) == 1 { mcp_content(id, "hart_list: invalid owner — use lowercase letters, digits, or single hyphens, pattern ^[a-z0-9]+(-[a-z0-9]+)*$", 1); return }
         }
         if fmt == "skills" {
             if ow == "" { mcp_content(id, "hart_list: 'owner' is required when format=skills", 1); return }
@@ -6083,7 +6091,7 @@ func mcp_tools_call(line, id) {
         url := hart_url() + "/v1/stale?x=1"
         ow := json_field(line, ap + "owner", "")
         if ow != "" {
-            if reject_bad_slug(ow) == 1 { mcp_content(id, "hart_stale: invalid owner — use letters, digits, or hyphens (no leading/trailing hyphen)", 1); return }
+            if reject_bad_slug(ow) == 1 { mcp_content(id, "hart_stale: invalid owner — use lowercase letters, digits, or single hyphens, pattern ^[a-z0-9]+(-[a-z0-9]+)*$", 1); return }
             url = url + "&owner=" + url_encode(slugify(ow))
         }
         ot := json_field(line, ap + "older_than", ""); if ot != "" { url = url + "&older_than=" + str(parse_duration(ot)) }

@@ -86,6 +86,12 @@ downgrade to public-by-URL. Failures are `400` with a structured body and **noth
 - **Accepted params:** `owner artifact id title format visibility read_key csp_mode csp_policy agent
   run parent tags meta fresh unguessable force live no_chrome dry_run` (`dry` / `dry-run` are aliases
   of `dry_run`). JSON/form bodies additionally take `html` (or `content` / `body`) for the page.
+- **`owner` / `artifact` are never normalized.** They must already match `^[a-z0-9]+(-[a-z0-9]+)*$`
+  (lowercase ASCII letters/digits, single inner hyphens; no uppercase, `_`, `.`, spaces, unicode,
+  leading/trailing/double hyphens). Otherwise `400 {"ok":false,"error":…,"param":"owner","pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"}`
+  and nothing is stored, so `Bad_Slug` can never collide with `bad-slug`. The same check applies to
+  every owner/artifact param (list, stale, team, admin mv `to`, CLI flags, MCP). Ids already stored
+  are unchanged and keep working.
 - **Extra params are rejected.** Clients sending params outside this list (e.g. `chrome=`, cache busters like `_=123`) get `400 unknown_param` with the accepted list. Every occurrence of a repeated enum/dry param is validated, not just the last.
 - **`dry_run`** (`1`/`true`; also `?dry=1`, `?dry-run=1`, JSON `{"dry_run":true}`) lints and returns
   `{ok, dry_run:true, would_block, bytes, lint}` without storing anything. Any other value than

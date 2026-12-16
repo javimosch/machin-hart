@@ -422,6 +422,16 @@ echo "== hardening (input validation + production defaults) =="
 eq "invalid owner rejected (400)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?owner=!!!&artifact=x" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "400"
 eq "invalid artifact rejected (400)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?owner=acme&artifact=!!!" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "400"
 has "publish invalid artifact body" "$(curl -s -X POST "$HART_URL/v1/publish?owner=acme&artifact=!!!" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "invalid artifact"
+# #41: no silent normalization
+for BAD in 'Bad_Slug!' 'Bad_Slug' 'BadSlug' 'bad_slug' 'bad--slug' '-bad' 'bad-'; do
+  eq "artifact '$BAD' rejected, not normalized (400)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?owner=tito&artifact=$BAD" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "400"
+done
+eq "uppercase owner rejected (400)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?owner=Bad_Owner!&artifact=x" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "400"
+BODY41="$(curl -s -X POST "$HART_URL/v1/publish?owner=tito&artifact=Bad_Slug!" -H 'content-type: text/html' --data-binary '<h1>x</h1>')"
+has "reject body names param" "$BODY41" '"param":"artifact"'
+has "reject body names pattern" "$BODY41" '[a-z0-9]+(-[a-z0-9]+)*'
+eq "nothing stored for rejected name" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/v1/artifacts/tito/bad-slug")" "404"
+eq "canonical name still accepted (200)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?owner=tito&artifact=bad-slug" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "200"
 eq "traversal id rejected at publish (400)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?id=acme/evil/../page" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "400"
 eq "double-slash id rejected at publish (400)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?id=acme//page" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "400"
 eq "multi-segment id rejected at publish (400)" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish?id=a/b/c" -H 'content-type: text/html' --data-binary '<h1>x</h1>')" "400"
