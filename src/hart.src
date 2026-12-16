@@ -2308,7 +2308,7 @@ func h_data(req) (res) {
     d_meta := ars[0].meta
     if d_meta_raw != "" { d_meta = as_meta(d_meta_raw) }
     sqlite_exec(db, "UPDATE artifacts SET data = ?, updated = ?, data_updated = ?, agent = ?, run_id = ?, meta = ? WHERE id = ?", []string{body, str(now()), str(now()), d_agent, d_run, d_meta, id})
-    sqlite_exec(db, "UPDATE versions SET data = ? WHERE artifact_id = ? AND version = ?", []string{body, id, str(ars[0].latest)})   // only the current latest tracks data; older versions stay pinned (#44)
+    sqlite_exec(db, "UPDATE versions SET data = ? WHERE artifact_id = ? AND version = (SELECT MAX(version) FROM versions WHERE artifact_id = ?)", []string{body, id, id})   // only the newest-published version tracks data; older ones (even if rollback made them latest) stay pinned (#44)
     search_reindex_artifact(db, id)
     audit(db, "data", ars[0].owner, id, 0, "", req)
     sqlite_close(db)
@@ -3103,6 +3103,15 @@ func lint_blocks(report) (n) {
     if index(report, "\"level\":\"error\"") >= 0 { n = 1 }
 }
 
+// tpl_escape — html_escape plus space, = and backtick, so a {{key}} inside an unquoted attribute can't add attributes.
+// URL attributes (href="{{u}}") are NOT sanitized: a javascript: URL is still the template author's concern.
+func tpl_escape(s) (o) {
+    o = html_escape(s)
+    o = replace(o, " ", "&#32;")
+    o = replace(o, "=", "&#61;")
+    o = replace(o, "`", "&#96;")
+}
+
 // json_doc_ok — 1 if s is valid JSON whose top level is an object or array (SQLite's strict parser).
 func json_doc_ok(db, s) (ok) {
     ok = 0
@@ -3135,7 +3144,7 @@ func apply_template(html, data) (out) {
         rep := ""
         val, err := json_get(data, "." + key)
         if err == "" { rep = unq(val) }
-        if raw == 0 { rep = html_escape(rep) }
+        if raw == 0 { rep = tpl_escape(rep) }
         res = res + substr(rest, 0, st) + rep
         pos = pos + st + op + rel + len(closer)
         guard = guard + 1
@@ -3152,8 +3161,8 @@ func data_script(data) (s) {
     d = replace(d, "<", "\\u003c")
     d = replace(d, ">", "\\u003e")
     d = replace(d, "&", "\\u0026")
-    d = replace(d, "\xe2\x80\xa8", "\\u2028")
-    d = replace(d, "\xe2\x80\xa9", "\\u2029")
+    d = replace(d, " ", "\\u2028")
+    d = replace(d, " ", "\\u2029")
     s = "<script>window.HART_DATA=" + d + ";</script>"
 }
 
@@ -3331,7 +3340,7 @@ func serve_artifact(db, req, id, ver, no_chrome, base_over) (res) {
     v := ver
     if v == 0 { v = ars[0].latest }
     data := ars[0].data
-    if v != ars[0].latest {
+    if 1 == 1 {
         pdrows := sqlite_query(db, "SELECT COALESCE(data,'') AS d FROM versions WHERE artifact_id = ? AND version = ?", []string{id, str(v)})
         pds := parse(pdrows, []DataRow{})
         if len(pds) > 0 { data = pds[0].d }
@@ -3740,7 +3749,7 @@ func guide_md(base, authline) (g) {
     g = g + "## Self-host in 30s\n\n```sh\ngit clone https://github.com/javimosch/machin-hart && cd machin-hart\n./runtime/fetch.sh          # seed the JSX runtime (react/babel)\n./build.sh                  # needs `machin` on PATH -> ./hart\n./hart serve 8799 &         # free/open by default\n```\nFor a private instance set `HART_TOKEN=<secret>` (gates publishing and management, not reading by link; details in /byok.md); expose publicly behind any reverse proxy and set `HART_PUBLIC=https://your.domain`.\n\n"
     g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
     g = g + "## Versioning\n\nRe-publishing the same `--owner/--artifact` appends a version; `latest` tracks newest, old versions are immutably pinned.\n- `" + base + "/a/<owner>/<artifact>` or `/latest` -> newest\n- `.../v<n>` -> a pinned version\n- `hart rollback <id> <v>` re-points latest (non-destructive)\n\n"
-    g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n**`POST /v1/data` (curl, no binary)** — `curl -X POST \"" + base + "/v1/data?owner=you&artifact=sales\" -H 'content-type: application/json' --data-binary '{\"points\":[3,1,4,1,5]}'` (add `-H 'authorization: Bearer $HART_TOKEN'` / `-H 'x-hart-owner-key: ...'` on locked instances; or `?id=you/sales`). The body must be valid JSON, top-level object or array — otherwise **422 `invalid_json`** and nothing is stored. Success: `{\"ok\":true,\"id\":...,\"data_bytes\":N,\"url\":...}`; unknown artifact 404.\n\n**Safety:** `{{key}}` values are HTML-escaped by default; use `{{{key}}}` only to deliberately inject trusted raw HTML. `window.HART_DATA` is serialized `</script>`-safe (`<`, `>`, `&`, U+2028/9 become `\\uXXXX` escapes — same JSON when parsed). **Data and versions:** the newest version tracks data pushes; publishing a new version snapshots the data it ships with, and older pinned `/v<n>` keep the data they had (data pushes never change them). `/data.json` is always the live data of the artifact.\n\n"
+    g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n**`POST /v1/data` (curl, no binary)** — `curl -X POST \"" + base + "/v1/data?owner=you&artifact=sales\" -H 'content-type: application/json' --data-binary '{\"points\":[3,1,4,1,5]}'` (add `-H 'authorization: Bearer $HART_TOKEN'` / `-H 'x-hart-owner-key: ...'` on locked instances; or `?id=you/sales`). The body must be valid JSON, top-level object or array — otherwise **422 `invalid_json`** and nothing is stored. Success: `{\"ok\":true,\"id\":...,\"data_bytes\":N,\"url\":...}`; unknown artifact 404.\n\n**Safety:** `{{key}}` values are HTML-escaped by default; use `{{{key}}}` only to deliberately inject trusted raw HTML. `window.HART_DATA` is serialized `</script>`-safe (`<`, `>`, `&`, U+2028/9 become `\\uXXXX` escapes — same JSON when parsed). **Data and versions:** the newest version tracks data pushes; publishing a new version snapshots the data it ships with, and older pinned `/v<n>` keep the data they had (data pushes never change them; after a rollback, `latest` serves that older version's own frozen data). `{{key}}` also escapes space, `=` and backtick, but URL attributes like `href=\"{{u}}\"` are not sanitized. `/data.json` is always the live data of the artifact.\n\n"
     g = g + "## Visibility\n\n- **unlisted** (default) — public read, not listed\n- **public** — public read + listed at `/explore` and `/o/<owner>` (`hart explore [q]`)\n- **private** — gated read: browsers get an unlock page (password -> signed cookie); agents send `X-Hart-Read-Key` (`HART_READ_KEY`). **Requires `--read-key`**: a private publish without one is refused (422 `private_requires_read_key`).\n- **team** (hart Pro) — gated read by **team membership**, not a password: any member of the owner reads it with their `X-Hart-Member-Key` (from `hart team invite` / `hart join <owner>`). No shared secret. Owner-key/admin always read (also the failsafe if the license lapses). Add members with `hart team invite <owner> <email> --role reader|writer` — a `reader` can read team artifacts but never write. Group harts within a team with `--tag`, and list them with `hart list --owner <owner> --visibility team`. In a browser, a member visits the artifact and clicks **Sign in with your team** (OIDC via `/team/signin`) to get a read-scoped session cookie — no header needed.\n\nSet with `--visibility` / `--read-key` at publish, or `hart visibility <id> <mode>` later.\n\n"
     g = g + "## Ownership (write protection)\n\nOn a free instance, the first write to a new `--owner` claims it. Pass `--owner-key <secret>` (or `HART_OWNER_KEY`) to claim a namespace; then all writes to that owner require the key (else 403). To retrofit a key on an existing open namespace (or rotate a keyed one), use `hart owner-key <owner> <new-key>` (admin or current owner key required). Anonymous (no-owner) artifacts get a random id.\n\n## Memory layer (provenance, search, lineage)\n\nArtifacts can carry provenance so agents can trace, find, and relate their work. At publish: `--agent <name> --run <id> --parent <id> --tags a,b --meta '{...}'`. `hart get` and `hart versions` return this metadata.\n\n- `hart search [query] [--owner --tag --agent --run --limit]` is ranked full-text artifact discovery across title, name, owner, tags, meta, live data, provenance, and the visible text of the latest artifact body. Results include canonical URLs, descriptions, and snippets. Visibility is respected.\n- `hart meta <id> [json]` reads or overwrites an artifact's structured meta JSON.\n- `hart lineage <id>` walks the `parent_id` chain up to 20 hops.\n- `hart diff <id> <v1> <v2>` reports changed/lines_added/lines_removed/size_delta.\n- `hart checkpoint <id>[@v] --name <label>` labels a version; `hart labels <id>` lists them.\n- `hart link <from> <to> --rel derived|depends|related|supersedes` relates two artifacts; `hart related <id>` follows those links.\n\n"
     g = g + "## JSX\n\n`hart publish app.jsx --format jsx` — author React/JSX; the daemon serves a same-origin React+Babel runtime and transpiles in-browser. No build step, no CDN. `React`/`ReactDOM` are globals; render into `#root`.\n\n"
@@ -4578,7 +4587,7 @@ func do_refresh(db, r) {
     if stat == "ok" { if json_doc_ok(db, data) == 0 { stat = "error: not valid JSON (data must be a JSON object or array)" } }
     if stat == "ok" {
         sqlite_exec(db, "UPDATE artifacts SET data = ?, updated = ?, data_updated = ? WHERE id = ?", []string{data, str(n), str(n), r.artifact_id})
-        sqlite_exec(db, "UPDATE versions SET data = ? WHERE artifact_id = ? AND version = (SELECT latest FROM artifacts WHERE id = ?)", []string{data, r.artifact_id, r.artifact_id})
+        sqlite_exec(db, "UPDATE versions SET data = ? WHERE artifact_id = ? AND version = (SELECT MAX(version) FROM versions WHERE artifact_id = ?)", []string{data, r.artifact_id, r.artifact_id})
         search_reindex_artifact(db, r.artifact_id)
     }
     sqlite_exec(db, "UPDATE refresh SET last = ?, next = ?, last_status = ? WHERE artifact_id = ?", []string{str(n), str(n + r.every), stat, r.artifact_id})

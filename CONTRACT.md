@@ -90,7 +90,7 @@ once; update the data with `hart data <id> '<json>'` and the page re-renders —
 data reaches the page two ways:
 
 - **`{{key}}`** placeholders in the markup are substituted with top-level values, **HTML-escaped**; `{{{key}}}` is the explicit raw opt-in. Data must be valid JSON (object/array) — `POST /v1/data` returns 422 `invalid_json` otherwise.
-- **`window.HART_DATA`** is injected as a JS global for scripts / JSX / charts to read (`<`, `>`, `&`, U+2028/9 are `\u`-escaped so data cannot close the script tag). Pinned `/v<n>` versions keep the data they had; only the newest version tracks data pushes.
+- **`window.HART_DATA`** is injected as a JS global for scripts / JSX / charts to read (`<`, `>`, `&`, U+2028/9 are `\u`-escaped so data cannot close the script tag). Pinned `/v<n>` versions keep the data they had; only the newest-published version tracks data pushes. A rollback serves that version's own frozen data; `data.json` stays live. `{{key}}` also escapes space/`=`/backtick (safe in unquoted attributes), but URL attributes (`href="{{u}}"`) are not sanitized.
 
 Data is a pointer, not a version (updating it doesn't mint a new version).
 

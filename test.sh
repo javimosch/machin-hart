@@ -100,7 +100,7 @@ eq "invalid JSON stored nothing" "$(curl -s "$HART_URL/a/acme/safe/data.json")" 
 eq "unicode/nested/quotes round-trip" "$(curl -s "$HART_URL/a/acme/safe/data.json" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["name"]+str(d["n"]["x"]))')" 'Ada "A" Lovelace é 😀[1, 2]'
 eq "XSS data accepted as valid JSON (200)" "$(dpost '{"name":"<script>alert(1)</script>&<!--   x"}')" "200"
 PG="$(curl -s "$HART_URL/a/acme/safe")"
-has "{{name}} is HTML-escaped by default" "$PG" '<h1>&lt;script&gt;alert(1)&lt;/script&gt;&amp;&lt;!-- '
+has "{{name}} is HTML-escaped by default" "$PG" '<h1>&lt;script&gt;alert(1)&lt;/script&gt;&amp;&lt;!--&#32;'
 has "{{{name}}} is the explicit raw opt-in" "$PG" '<i><script>alert(1)</script>'
 has "HART_DATA escapes < as backslash-u003c" "$PG" 'window.HART_DATA={"name":"\u003cscript\u003ealert(1)\u003c/script\u003e\u0026\u003c!-- '
 eq "HART_DATA script has no </script> breakout" "$(echo "$PG" | python3 -c 'import sys,re;h=sys.stdin.read();m=re.search(r"window\.HART_DATA=(.*?);</script>",h,re.S);print("</script" in m.group(1).lower())')" "False"
@@ -113,6 +113,24 @@ has "pinned v2 (latest) tracks data" "$(curl -s "$HART_URL/a/acme/safe/v2")" '<h
 has "pinned v1 keeps its data (immutable)" "$(curl -s "$HART_URL/a/acme/safe/v1")" '<h1>Ada</h1>'
 dpost '{"name":"Hopper"}' >/dev/null
 has "pinned v1 unchanged after more data pushes" "$(curl -s "$HART_URL/a/acme/safe/v1")" '<h1>Ada</h1>'
+dpost "$(printf '{"name":"a\xe2\x80\xa8b\xe2\x80\xa9c <"}')" >/dev/null
+curl -s "$HART_URL/a/acme/safe" | python3 -c 'import sys,re;h=sys.stdin.buffer.read();sys.stdout.buffer.write(re.search(rb"window\.HART_DATA=(.*?);</script>",h,re.S).group(1))' > "$TMP/pg.raw"
+eq "raw U+2028 not in HART_DATA output" "$(grep -c "$(printf '\xe2\x80\xa8')" "$TMP/pg.raw")" "0"
+eq "raw U+2029 not in HART_DATA output" "$(grep -c "$(printf '\xe2\x80\xa9')" "$TMP/pg.raw")" "0"
+has "U+2028 escaped as 6 chars" "$(cat "$TMP/pg.raw")" 'a\u2028b\u2029c'
+dpost '{"name":"A"}' >/dev/null
+printf '<h1>{{name}}</h1>' > "$TMP/rb1.html"; printf '<h1>{{name}}</h1><p>2</p>' > "$TMP/rb2.html"
+./hart publish "$TMP/rb1.html" --owner acme --artifact rbk >/dev/null
+curl -s -o /dev/null -X POST "$HART_URL/v1/data?owner=acme&artifact=rbk" --data-binary '{"name":"A"}'
+./hart publish "$TMP/rb2.html" --owner acme --artifact rbk >/dev/null
+./hart rollback acme/rbk 1 >/dev/null
+curl -s -o /dev/null -X POST "$HART_URL/v1/data?owner=acme&artifact=rbk" --data-binary '{"name":"C"}'
+has "after rollback, pinned v1 still has A" "$(curl -s "$HART_URL/a/acme/rbk/v1")" '<h1>A</h1>'
+has "after rollback, latest serves v1 frozen data" "$(curl -s "$HART_URL/a/acme/rbk")" '<h1>A</h1>'
+has "after rollback, newest v2 tracks data" "$(curl -s "$HART_URL/a/acme/rbk/v2")" '<h1>C</h1>'
+eq "data.json stays live after rollback" "$(curl -s "$HART_URL/a/acme/rbk/data.json")" '{"name":"C"}'
+dpost '{"name":"a b=c"}' >/dev/null
+has "space and = escaped in {{key}}" "$(curl -s "$HART_URL/a/acme/safe")" '<h1>a&#32;b&#61;c</h1>'
 eq "value containing {{x}} is not re-expanded" "$(dpost '{"name":"{{x}}","x":"BOOM"}' >/dev/null; curl -s "$HART_URL/a/acme/safe" | grep -c '<h1>BOOM')" "0"
 
 echo "== CSP linter =="
@@ -348,12 +366,12 @@ RS=$(./hart refresh acme/page --url "$HART_URL/_health" --every 5s)
 eq "refresh set ok" "$(echo "$RS" | jget ok)" "True"
 eq "sub-30s interval clamps to 30" "$(echo "$RS" | jget every)" "30"
 has "refresh --now runs and reports ok" "$(./hart refresh acme/page --now)" '"last_status":"ok"'
-has "page now embeds the fetched data" "$(curl -s "$HART_URL/a/acme/page")" '"service":"hart"'
+has "page now embeds the fetched data" "$(curl -s "$HART_URL/a/acme/page/v3")" '"service":"hart"'
 has "refresh status shows configured" "$(./hart refresh acme/page)" '"configured":true'
 # cmd source requires the admin token; without it -> 403
 has "cmd source needs admin (403 without)" "$(HART_ADMIN_TOKEN= ./hart refresh acme/page --cmd 'echo x' --every 30s 2>&1)" "admin only"
 has "cmd source ok with admin token" "$(./hart refresh acme/page --cmd 'printf "{\"n\":1}"' --every 30s)" '"kind":"cmd"'
-has "cmd --now pushes JSON" "$(./hart refresh acme/page --now && curl -s "$HART_URL/a/acme/page")" '"n":1'
+has "cmd --now pushes JSON" "$(./hart refresh acme/page --now && curl -s "$HART_URL/a/acme/page/v3")" '"n":1'
 # non-JSON output is rejected, existing data preserved
 has "non-JSON source rejected" "$(./hart refresh acme/page --cmd 'echo nope' --every 30s >/dev/null; ./hart refresh acme/page --now)" "not JSON"
 has "refresh --off disables" "$(./hart refresh acme/page --off)" '"enabled":false'
