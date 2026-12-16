@@ -85,6 +85,36 @@ D=$(./hart data acme/page '{"t":"LIVE"}')
 eq "data ok" "$(echo "$D" | jget ok)" "True"
 has "page re-renders with data" "$(curl -s "$HART_URL/a/acme/page")" "window.HART_DATA"
 
+echo "== data endpoint safety (#44) =="
+printf '<h1>{{name}}</h1><i>{{{name}}}</i><p>ok</p>' > "$TMP/sf1.html"
+./hart publish "$TMP/sf1.html" --owner acme --artifact safe >/dev/null
+printf '<h1>{{name}}</h1><i>{{{name}}}</i><p>v2</p>' > "$TMP/sf2.html"
+dpost() { curl -s -o "$TMP/dout" -w '%{http_code}' -X POST "$HART_URL/v1/data?owner=acme&artifact=safe" -H 'content-type: application/json' --data-binary "$1"; }
+eq "valid data accepted (200)" "$(dpost '{"name":"Ada \"A\" Lovelace é 😀","n":{"x":[1,2]}}')" "200"
+SAFE_BEFORE="$(curl -s "$HART_URL/a/acme/safe/data.json")"
+eq "invalid JSON rejected (422)" "$(dpost 'not-json')" "422"
+has "invalid JSON structured error" "$(cat "$TMP/dout")" '"error":"invalid_json"'
+eq "truncated JSON rejected (422)" "$(dpost '{"a":')" "422"
+eq "bare scalar rejected (422)" "$(dpost '"str"')" "422"
+eq "invalid JSON stored nothing" "$(curl -s "$HART_URL/a/acme/safe/data.json")" "$SAFE_BEFORE"
+eq "unicode/nested/quotes round-trip" "$(curl -s "$HART_URL/a/acme/safe/data.json" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["name"]+str(d["n"]["x"]))')" 'Ada "A" Lovelace é 😀[1, 2]'
+eq "XSS data accepted as valid JSON (200)" "$(dpost '{"name":"<script>alert(1)</script>&<!--   x"}')" "200"
+PG="$(curl -s "$HART_URL/a/acme/safe")"
+has "{{name}} is HTML-escaped by default" "$PG" '<h1>&lt;script&gt;alert(1)&lt;/script&gt;&amp;&lt;!-- '
+has "{{{name}}} is the explicit raw opt-in" "$PG" '<i><script>alert(1)</script>'
+has "HART_DATA escapes < as backslash-u003c" "$PG" 'window.HART_DATA={"name":"\u003cscript\u003ealert(1)\u003c/script\u003e\u0026\u003c!-- '
+eq "HART_DATA script has no </script> breakout" "$(echo "$PG" | python3 -c 'import sys,re;h=sys.stdin.read();m=re.search(r"window\.HART_DATA=(.*?);</script>",h,re.S);print("</script" in m.group(1).lower())')" "False"
+dpost '{"name":"Ada"}' >/dev/null
+./hart publish "$TMP/sf2.html" --owner acme --artifact safe >/dev/null
+eq "new version inherits current data" "$(curl -s "$HART_URL/a/acme/safe/v2" | grep -c '<h1>Ada</h1>')" "1"
+dpost '{"name":"Grace"}' >/dev/null
+has "latest renders new data" "$(curl -s "$HART_URL/a/acme/safe")" '<h1>Grace</h1>'
+has "pinned v2 (latest) tracks data" "$(curl -s "$HART_URL/a/acme/safe/v2")" '<h1>Grace</h1>'
+has "pinned v1 keeps its data (immutable)" "$(curl -s "$HART_URL/a/acme/safe/v1")" '<h1>Ada</h1>'
+dpost '{"name":"Hopper"}' >/dev/null
+has "pinned v1 unchanged after more data pushes" "$(curl -s "$HART_URL/a/acme/safe/v1")" '<h1>Ada</h1>'
+eq "value containing {{x}} is not re-expanded" "$(dpost '{"name":"{{x}}","x":"BOOM"}' >/dev/null; curl -s "$HART_URL/a/acme/safe" | grep -c '<h1>BOOM')" "0"
+
 echo "== CSP linter =="
 BAD="$TMP/bad.html"; printf '<script src="https://evil.example/x.js"></script>' > "$BAD"
 eq "external ref rejected (422)" "$(./hart publish "$BAD" --owner acme --artifact bad >/dev/null 2>&1; echo $?)" "80"

@@ -13,6 +13,7 @@ type VerRow struct { version int  format string  created int  meta string  agent
 type PubEnv struct { owner string  artifact string  id string  title string  format string  visibility string  read_key string  csp_mode string  csp_policy string  agent string  run string  parent string  tags string  html string  content string  body string  unguessable int  force int  fresh int  live int  no_chrome int }
 type HtmlRow struct { html string  format string  title string }
 type SumRow struct { s int }
+type DataRow struct { d string }
 type CntRow struct { n int }
 type OwnerRow struct { owner string  key_hash string  created int }
 type ListRow struct { id string  owner string  name string  title string  visibility string  updated int }
@@ -324,6 +325,8 @@ func opendb() (db) {
     sqlite_exec(db, "ALTER TABLE artifacts ADD COLUMN visibility TEXT DEFAULT 'unlisted'", []string{})   // unlisted (default) | public | private
     sqlite_exec(db, "ALTER TABLE artifacts ADD COLUMN read_key_hash TEXT DEFAULT ''", []string{})   // sha256 of the read password (private mode)
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS versions(artifact_id TEXT, version INTEGER, title TEXT, format TEXT, html TEXT, hash TEXT, created INTEGER, PRIMARY KEY(artifact_id, version))", []string{})
+    sqlite_exec(db, "ALTER TABLE versions ADD COLUMN data TEXT", []string{})   // per-version data snapshot: a pinned /vN renders the data as of that version (#44)
+    sqlite_exec(db, "UPDATE versions SET data = COALESCE((SELECT a.data FROM artifacts a WHERE a.id = versions.artifact_id), '') WHERE data IS NULL", []string{})   // freeze legacy versions at their current data
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS hits(ip TEXT, ts INTEGER)", []string{})   // per-IP submit rate window
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS read_hits(ip TEXT, artifact_id TEXT, ts INTEGER)", []string{})   // per-IP failed private read attempts
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS owners(owner TEXT PRIMARY KEY, key_hash TEXT DEFAULT '', created INTEGER)", []string{})   // namespace claim keys
@@ -2244,6 +2247,7 @@ func h_publish(req) (res) {
         sqlite_exec(db, "INSERT INTO artifacts(id, owner, name, title, latest, visibility, read_key_hash, created, updated, fresh_ttl, live, csp_mode, csp_policy, no_chrome, meta, agent, run_id, parent_id, tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", []string{id, owner, artifact, title, str(ver), vis, rkh, str(n), str(n), str(parse_int(query(req, "fresh"))), str(livep), csp_mode, csp_policy, str(ncp), p_meta, p_agent, p_run, p_parent, p_tags})
     }
     if deduped == 0 { sqlite_exec(db, "INSERT INTO versions(artifact_id, version, title, format, html, hash, created, meta, agent, run_id, parent_id, tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", []string{id, str(ver), title, format, body, hash, str(n), p_meta, p_agent, p_run, p_parent, p_tags}) }
+    if deduped == 0 { sqlite_exec(db, "UPDATE versions SET data = COALESCE((SELECT data FROM artifacts WHERE id = ?), '') WHERE artifact_id = ? AND version = ?", []string{id, id, str(ver)}) }   // snapshot the data this version ships with (#44)
     search_reindex_artifact(db, id)
     audit(db, "publish", owner, id, ver, format, req)
     // Apply the artifact's retention, if it has one. Done here rather than by a sweeper so
@@ -2291,6 +2295,7 @@ func h_data(req) (res) {
     if valid_id(id) == 0 { sqlite_close(db); return response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"invalid id\"}") }
     body := req.body
     if body == "" { sqlite_close(db); return response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"empty data body\"}") }
+    if json_doc_ok(db, body) == 0 { sqlite_close(db); return response("422 Unprocessable Entity", "application/json", "{\"ok\":false,\"error\":\"invalid_json\",\"message\":\"data body must be valid JSON (an object or array); nothing was stored\"}") }
     arows := sqlite_query(db, "SELECT id, owner, name, title, latest, data, visibility, read_key_hash, created, updated, meta, agent, run_id, parent_id, tags FROM artifacts WHERE id = ?", []string{id})
     ars := parse(arows, []ArtRow{})
     if len(ars) == 0 { sqlite_close(db); return response("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"no such artifact — publish the template first\"}") }
@@ -2303,6 +2308,7 @@ func h_data(req) (res) {
     d_meta := ars[0].meta
     if d_meta_raw != "" { d_meta = as_meta(d_meta_raw) }
     sqlite_exec(db, "UPDATE artifacts SET data = ?, updated = ?, data_updated = ?, agent = ?, run_id = ?, meta = ? WHERE id = ?", []string{body, str(now()), str(now()), d_agent, d_run, d_meta, id})
+    sqlite_exec(db, "UPDATE versions SET data = ? WHERE artifact_id = ? AND version = ?", []string{body, id, str(ars[0].latest)})   // only the current latest tracks data; older versions stay pinned (#44)
     search_reindex_artifact(db, id)
     audit(db, "data", ars[0].owner, id, 0, "", req)
     sqlite_close(db)
@@ -3097,32 +3103,57 @@ func lint_blocks(report) (n) {
     if index(report, "\"level\":\"error\"") >= 0 { n = 1 }
 }
 
+// json_doc_ok — 1 if s is valid JSON whose top level is an object or array (SQLite's strict parser).
+func json_doc_ok(db, s) (ok) {
+    ok = 0
+    if s == "" { return ok }
+    rows := sqlite_query(db, "SELECT CASE WHEN json_valid(?1) THEN json_type(?1) ELSE '' END AS t", []string{s})
+    t, _ := json_get(rows, "[0].t")
+    if t == "\"object\"" || t == "\"array\"" { ok = 1 }
+}
+
 // apply_template — replace {{key}} placeholders in the HTML with top-level values from the
-// artifact's data JSON. Bounded loop; unknown keys become empty.
+// artifact's data JSON. Values are HTML-escaped by default; {{{key}}} is the explicit raw opt-in.
+// Replacement text is never re-scanned. Bounded loop; unknown keys become empty.
 func apply_template(html, data) (out) {
     out = html
     if data == "" { return out }
+    res := ""
+    pos := 0
     guard := 0
     for guard < 500 {
-        st := index(out, "{{")
-        if st < 0 { return out }
-        rel := index(substr(out, st, len(out)), "}}")
-        if rel < 0 { return out }
-        en := st + rel
-        key := trim(substr(out, st + 2, en))
+        rest := substr(html, pos, len(html))
+        st := index(rest, "{{")
+        if st < 0 { out = res + rest; return out }
+        op := 2
+        closer := "}}"
+        raw := 0
+        if substr(rest, st + 2, st + 3) == "{" { op = 3; closer = "}}}"; raw = 1 }
+        rel := index(substr(rest, st + op, len(rest)), closer)
+        if rel < 0 { out = res + rest; return out }
+        key := trim(substr(rest, st + op, st + op + rel))
         rep := ""
         val, err := json_get(data, "." + key)
         if err == "" { rep = unq(val) }
-        out = substr(out, 0, st) + rep + substr(out, en + 2, len(out))
+        if raw == 0 { rep = html_escape(rep) }
+        res = res + substr(rest, 0, st) + rep
+        pos = pos + st + op + rel + len(closer)
         guard = guard + 1
     }
+    out = res + substr(html, pos, len(html))
 }
 
 // data_script — inject the live data as a JS global so templates (charts, JSX, anything) read
-// window.HART_DATA. Empty data -> {}.
+// window.HART_DATA. Empty data -> {}. < > & and U+2028/2029 are \u-escaped (still valid JSON/JS)
+// so data can never close the <script> tag or open an HTML comment.
 func data_script(data) (s) {
     d := data
     if d == "" { d = "{}" }
+    d = replace(d, "<", "\\u003c")
+    d = replace(d, ">", "\\u003e")
+    d = replace(d, "&", "\\u0026")
+    d = replace(d, "\xe2\x80\xa8", "\\u2028")
+    d = replace(d, "\xe2\x80\xa9", "\\u2029")
     s = "<script>window.HART_DATA=" + d + ";</script>"
 }
 
@@ -3300,6 +3331,11 @@ func serve_artifact(db, req, id, ver, no_chrome, base_over) (res) {
     v := ver
     if v == 0 { v = ars[0].latest }
     data := ars[0].data
+    if v != ars[0].latest {
+        pdrows := sqlite_query(db, "SELECT COALESCE(data,'') AS d FROM versions WHERE artifact_id = ? AND version = ?", []string{id, str(v)})
+        pds := parse(pdrows, []DataRow{})
+        if len(pds) > 0 { data = pds[0].d }
+    }
     gated := 0
     if ars[0].read_key_hash != "" { gated = 1 }
     // live flag + poll cadence (D2 slice 2), read while the db is still open
@@ -3704,7 +3740,7 @@ func guide_md(base, authline) (g) {
     g = g + "## Self-host in 30s\n\n```sh\ngit clone https://github.com/javimosch/machin-hart && cd machin-hart\n./runtime/fetch.sh          # seed the JSX runtime (react/babel)\n./build.sh                  # needs `machin` on PATH -> ./hart\n./hart serve 8799 &         # free/open by default\n```\nFor a private instance set `HART_TOKEN=<secret>` (gates publishing and management, not reading by link; details in /byok.md); expose publicly behind any reverse proxy and set `HART_PUBLIC=https://your.domain`.\n\n"
     g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
     g = g + "## Versioning\n\nRe-publishing the same `--owner/--artifact` appends a version; `latest` tracks newest, old versions are immutably pinned.\n- `" + base + "/a/<owner>/<artifact>` or `/latest` -> newest\n- `.../v<n>` -> a pinned version\n- `hart rollback <id> <v>` re-points latest (non-destructive)\n\n"
-    g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n"
+    g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n**`POST /v1/data` (curl, no binary)** — `curl -X POST \"" + base + "/v1/data?owner=you&artifact=sales\" -H 'content-type: application/json' --data-binary '{\"points\":[3,1,4,1,5]}'` (add `-H 'authorization: Bearer $HART_TOKEN'` / `-H 'x-hart-owner-key: ...'` on locked instances; or `?id=you/sales`). The body must be valid JSON, top-level object or array — otherwise **422 `invalid_json`** and nothing is stored. Success: `{\"ok\":true,\"id\":...,\"data_bytes\":N,\"url\":...}`; unknown artifact 404.\n\n**Safety:** `{{key}}` values are HTML-escaped by default; use `{{{key}}}` only to deliberately inject trusted raw HTML. `window.HART_DATA` is serialized `</script>`-safe (`<`, `>`, `&`, U+2028/9 become `\\uXXXX` escapes — same JSON when parsed). **Data and versions:** the newest version tracks data pushes; publishing a new version snapshots the data it ships with, and older pinned `/v<n>` keep the data they had (data pushes never change them). `/data.json` is always the live data of the artifact.\n\n"
     g = g + "## Visibility\n\n- **unlisted** (default) — public read, not listed\n- **public** — public read + listed at `/explore` and `/o/<owner>` (`hart explore [q]`)\n- **private** — gated read: browsers get an unlock page (password -> signed cookie); agents send `X-Hart-Read-Key` (`HART_READ_KEY`). **Requires `--read-key`**: a private publish without one is refused (422 `private_requires_read_key`).\n- **team** (hart Pro) — gated read by **team membership**, not a password: any member of the owner reads it with their `X-Hart-Member-Key` (from `hart team invite` / `hart join <owner>`). No shared secret. Owner-key/admin always read (also the failsafe if the license lapses). Add members with `hart team invite <owner> <email> --role reader|writer` — a `reader` can read team artifacts but never write. Group harts within a team with `--tag`, and list them with `hart list --owner <owner> --visibility team`. In a browser, a member visits the artifact and clicks **Sign in with your team** (OIDC via `/team/signin`) to get a read-scoped session cookie — no header needed.\n\nSet with `--visibility` / `--read-key` at publish, or `hart visibility <id> <mode>` later.\n\n"
     g = g + "## Ownership (write protection)\n\nOn a free instance, the first write to a new `--owner` claims it. Pass `--owner-key <secret>` (or `HART_OWNER_KEY`) to claim a namespace; then all writes to that owner require the key (else 403). To retrofit a key on an existing open namespace (or rotate a keyed one), use `hart owner-key <owner> <new-key>` (admin or current owner key required). Anonymous (no-owner) artifacts get a random id.\n\n## Memory layer (provenance, search, lineage)\n\nArtifacts can carry provenance so agents can trace, find, and relate their work. At publish: `--agent <name> --run <id> --parent <id> --tags a,b --meta '{...}'`. `hart get` and `hart versions` return this metadata.\n\n- `hart search [query] [--owner --tag --agent --run --limit]` is ranked full-text artifact discovery across title, name, owner, tags, meta, live data, provenance, and the visible text of the latest artifact body. Results include canonical URLs, descriptions, and snippets. Visibility is respected.\n- `hart meta <id> [json]` reads or overwrites an artifact's structured meta JSON.\n- `hart lineage <id>` walks the `parent_id` chain up to 20 hops.\n- `hart diff <id> <v1> <v2>` reports changed/lines_added/lines_removed/size_delta.\n- `hart checkpoint <id>[@v] --name <label>` labels a version; `hart labels <id>` lists them.\n- `hart link <from> <to> --rel derived|depends|related|supersedes` relates two artifacts; `hart related <id>` follows those links.\n\n"
     g = g + "## JSX\n\n`hart publish app.jsx --format jsx` — author React/JSX; the daemon serves a same-origin React+Babel runtime and transpiles in-browser. No build step, no CDN. `React`/`ReactDOM` are globals; render into `#root`.\n\n"
@@ -4539,8 +4575,10 @@ func do_refresh(db, r) {
             }
         }
     }
+    if stat == "ok" { if json_doc_ok(db, data) == 0 { stat = "error: not valid JSON (data must be a JSON object or array)" } }
     if stat == "ok" {
         sqlite_exec(db, "UPDATE artifacts SET data = ?, updated = ?, data_updated = ? WHERE id = ?", []string{data, str(n), str(n), r.artifact_id})
+        sqlite_exec(db, "UPDATE versions SET data = ? WHERE artifact_id = ? AND version = (SELECT latest FROM artifacts WHERE id = ?)", []string{data, r.artifact_id, r.artifact_id})
         search_reindex_artifact(db, r.artifact_id)
     }
     sqlite_exec(db, "UPDATE refresh SET last = ?, next = ?, last_status = ? WHERE artifact_id = ?", []string{str(n), str(n + r.every), stat, r.artifact_id})
@@ -5514,6 +5552,11 @@ func cmd_data(a) {
     if len(a) < 3 { die(80, "usage: hart data <id> '<json>' [--agent <name>] [--run <id>] [--meta '<json>']  |  hart data --owner <who> --artifact <name> '<json>'") }
     id := cli_resolve_id(a, 2)
     json := a[len(a) - 1]
+    // the JSON payload is the first {…} / […] argument — not blindly the last arg, which is a flag value after `--run x` (#44)
+    ji := 2
+    for ji < len(a) {
+        if substr(a[ji], 0, 1) == "{" || substr(a[ji], 0, 1) == "[" { json = a[ji]; ji = len(a) } else { ji = ji + 1 }
+    }
     owner := ""
     if valid_id(id) == 1 { owner = substr(id, 0, index(id, "/")) }
     url := hart_url() + "/v1/data?x=1&id=" + url_encode(id)
