@@ -97,6 +97,10 @@ Set with `--visibility` at publish (or `hart visibility <id> <mode>` later):
 
 A **private** artifact requires a read key: a browser is shown a password **unlock page**
 (`POST /a/<id>/unlock` → an HMAC-signed cookie), and an agent sends an **`X-Hart-Read-Key`** header.
+**`private` without a read key is refused**: `POST /v1/publish` and `/v1/visibility` return `422`
+`{"ok":false,"code":"private_requires_read_key"}` and change nothing — a publish never reports
+`"visibility":"private"` unless it is actually gated. (Legacy private rows that have no key fail
+closed: only the admin token / owner key can read them, and they never appear in search.)
 Reads are otherwise always public (unlisted ≠ secret — the URL is just not advertised).
 
 ## Ownership

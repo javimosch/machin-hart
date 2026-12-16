@@ -107,6 +107,13 @@ echo "== visibility + gated read =="
 eq "private: no key -> 401 unlock" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/acme/secret")" "401"
 eq "private: correct key -> 200" "$(curl -s -o /dev/null -w '%{http_code}' -H 'x-hart-read-key: pw' "$HART_URL/a/acme/secret")" "200"
 ./hart publish "$P" --owner acme --artifact pub --visibility public --title "Public hello" >/dev/null
+# #42: private without a read key is refused, never published public/indexed
+PK=$(curl -s -o "$TMP/pk.out" -w '%{http_code}' -X POST "$HART_URL/v1/publish?owner=acme&artifact=nokey&visibility=private" -H 'content-type: text/html' --data-binary '<html><body>nokeyprobe42</body></html>')
+eq "private w/o key: publish refused 422" "$PK" "422"
+has "private w/o key: structured error code" "$(cat "$TMP/pk.out")" "private_requires_read_key"
+eq "private w/o key: nothing served" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/acme/nokey")" "404"
+eq "private w/o key: not searchable" "$(curl -s "$HART_URL/v1/search?q=nokeyprobe42" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')" "0"
+eq "visibility: private w/o key refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/visibility?id=acme/pub2&visibility=private")" "404"
 has "public artifact listed in explore" "$(./hart explore)" "acme/pub"
 
 echo "== server-side read-key fetch (#16 slice 3) =="

@@ -528,6 +528,8 @@ func artifact_read_authorized(db, id, owner, vis, kh, req) (ok) {
         if kh != "" { if read_authorized(db, id, kh, req) == 1 { return 1 } }
         return 0
     }
+    // fail closed (#42): private with no read key is readable only by admin / owner-key, never public
+    if vis == "private" && kh == "" { return owner_key_only(db, owner, req) }
     ok = read_authorized(db, id, kh, req)
 }
 
@@ -576,6 +578,8 @@ func can_read(db, id, req) (ok) {
     if ars[0].visibility != "private" { return 1 }
     if check_admin(req) == 1 { return 1 }
     if read_owner_key_ok(db, ars[0].owner, req) == 1 { return 1 }
+    // fail closed: a private artifact with no read key is NOT public (#42) — only admin/owner-key read it
+    if ars[0].read_key_hash == "" { return 0 }
     ok = read_authorized(db, id, ars[0].read_key_hash, req)
 }
 
@@ -1981,6 +1985,15 @@ func h_publish(req) (res) {
     ver := 1
     arows := sqlite_query(db, "SELECT id, owner, name, title, latest, data, visibility, read_key_hash, created, updated, meta, agent, run_id, parent_id, tags FROM artifacts WHERE id = ?", []string{id})
     ars := parse(arows, []ArtRow{})
+    // #42: `private` is only ever accepted when it is actually gated by a read key. Refuse (422)
+    // rather than publish something labelled private that is not.
+    eff_vis := vis
+    eff_kh := rkh
+    if len(ars) > 0 {
+        if query(req, "visibility") == "" { eff_vis = ars[0].visibility }
+        if eff_kh == "" { eff_kh = ars[0].read_key_hash }
+    }
+    if eff_vis == "private" && eff_kh == "" { sqlite_close(db); return response("422 Unprocessable Entity", "application/json", "{\"ok\":false,\"error\":\"visibility=private requires a read key (read_key=<password> / --read-key); without one the artifact would not be gated. Nothing was published.\",\"code\":\"private_requires_read_key\",\"hint\":\"add &read_key=<password>, or use visibility=unlisted if public-by-URL is intended\"}") }
     // on re-publish with no explicit --meta, start from existing meta so extracted fields update
     if id != "" && len(ars) > 0 && p_meta_raw == "" { p_meta = ars[0].meta }
     // Extract skill metadata: frontmatter > HTML meta > CLI title > slug.
@@ -2942,7 +2955,7 @@ func h_artifact_data(req, id) (res) {
     if len(ars) == 0 { sqlite_close(db); return response("404 Not Found", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"not found\"}") }
     kh := ars[0].read_key_hash
     vis := ars[0].visibility
-    if vis == "team" || kh != "" {
+    if vis == "team" || vis == "private" || kh != "" {
         ip := hart_client_ip(req)
         if kh != "" { if read_rate_check(db, ip, id) == 0 { sqlite_close(db); return response("429 Too Many Requests", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"rate limit: too many read attempts — slow down\"}") } }
         if artifact_read_authorized(db, id, ars[0].owner, vis, kh, req) == 0 {
@@ -2974,7 +2987,7 @@ func h_artifact_html(db, req, id) (res) {
     if len(ars) == 0 { sqlite_close(db); return response("404 Not Found", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"not found\"}") }
     kh := ars[0].read_key_hash
     vis := ars[0].visibility
-    if vis == "team" || kh != "" {
+    if vis == "team" || vis == "private" || kh != "" {
         ip := hart_client_ip(req)
         if kh != "" { if read_rate_check(db, ip, id) == 0 { sqlite_close(db); return response("429 Too Many Requests", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"rate limit: too many read attempts — slow down\"}") } }
         if artifact_read_authorized(db, id, ars[0].owner, vis, kh, req) == 0 {
@@ -3072,7 +3085,7 @@ func serve_artifact(db, req, id, ver, no_chrome, base_over) (res) {
     vis := ars[0].visibility
     // read gate: `team` artifacts are membership-gated even with no read_key (#33); `private` uses the
     // read_key/cookie with brute-force rate-limiting; public/unlisted fall straight through.
-    if vis == "team" || kh != "" {
+    if vis == "team" || vis == "private" || kh != "" {
         if kh != "" {
             if read_rate_check(db, ip, id) == 0 {
                 sqlite_close(db)
@@ -3310,9 +3323,16 @@ func h_visibility(req) (res) {
     if vis != "" {
         if vis != "public" && vis != "private" && vis != "unlisted" && vis != "team" { sqlite_close(db); return response("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"visibility must be unlisted|public|private|team\"}") }
         if vis == "team" && licensed_db(db, "teams") == 0 { sqlite_close(db); return response("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"team visibility is a hart Pro (teams) feature — hart license\",\"pro\":0}") }
-        sqlite_exec(db, "UPDATE artifacts SET visibility = ? WHERE id = ?", []string{vis, id})
     }
     rk := query(req, "read_key")
+    // #42: never leave an artifact `private` without a read key
+    fin_vis := ars[0].visibility
+    if vis != "" { fin_vis = vis }
+    fin_has_key := 0
+    if ars[0].read_key_hash != "" || rk != "" { fin_has_key = 1 }
+    if query(req, "clear_read_key") == "1" && rk == "" { fin_has_key = 0 }
+    if fin_vis == "private" && fin_has_key == 0 { sqlite_close(db); return response("422 Unprocessable Entity", "application/json", "{\"ok\":false,\"error\":\"visibility=private requires a read key (--read-key <password>); nothing changed.\",\"code\":\"private_requires_read_key\"}") }
+    if vis != "" { sqlite_exec(db, "UPDATE artifacts SET visibility = ? WHERE id = ?", []string{vis, id}) }
     if rk != "" { sqlite_exec(db, "UPDATE artifacts SET read_key_hash = ? WHERE id = ?", []string{to_hex(sha256_bytes(bytes(rk))), id}) }
     if query(req, "clear_read_key") == "1" { sqlite_exec(db, "UPDATE artifacts SET read_key_hash = '' WHERE id = ?", []string{id}) }
     audit(db, "visibility", ars[0].owner, id, 0, vis, req)
@@ -3494,7 +3514,7 @@ func guide_md(base, authline) (g) {
     g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
     g = g + "## Versioning\n\nRe-publishing the same `--owner/--artifact` appends a version; `latest` tracks newest, old versions are immutably pinned.\n- `" + base + "/a/<owner>/<artifact>` or `/latest` -> newest\n- `.../v<n>` -> a pinned version\n- `hart rollback <id> <v>` re-points latest (non-destructive)\n\n"
     g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n"
-    g = g + "## Visibility\n\n- **unlisted** (default) — public read, not listed\n- **public** — public read + listed at `/explore` and `/o/<owner>` (`hart explore [q]`)\n- **private** — gated read: browsers get an unlock page (password -> signed cookie); agents send `X-Hart-Read-Key` (`HART_READ_KEY`).\n- **team** (hart Pro) — gated read by **team membership**, not a password: any member of the owner reads it with their `X-Hart-Member-Key` (from `hart team invite` / `hart join <owner>`). No shared secret. Owner-key/admin always read (also the failsafe if the license lapses). Add members with `hart team invite <owner> <email> --role reader|writer` — a `reader` can read team artifacts but never write. Group harts within a team with `--tag`, and list them with `hart list --owner <owner> --visibility team`. In a browser, a member visits the artifact and clicks **Sign in with your team** (OIDC via `/team/signin`) to get a read-scoped session cookie — no header needed.\n\nSet with `--visibility` / `--read-key` at publish, or `hart visibility <id> <mode>` later.\n\n"
+    g = g + "## Visibility\n\n- **unlisted** (default) — public read, not listed\n- **public** — public read + listed at `/explore` and `/o/<owner>` (`hart explore [q]`)\n- **private** — gated read: browsers get an unlock page (password -> signed cookie); agents send `X-Hart-Read-Key` (`HART_READ_KEY`). **Requires `--read-key`**: a private publish without one is refused (422 `private_requires_read_key`).\n- **team** (hart Pro) — gated read by **team membership**, not a password: any member of the owner reads it with their `X-Hart-Member-Key` (from `hart team invite` / `hart join <owner>`). No shared secret. Owner-key/admin always read (also the failsafe if the license lapses). Add members with `hart team invite <owner> <email> --role reader|writer` — a `reader` can read team artifacts but never write. Group harts within a team with `--tag`, and list them with `hart list --owner <owner> --visibility team`. In a browser, a member visits the artifact and clicks **Sign in with your team** (OIDC via `/team/signin`) to get a read-scoped session cookie — no header needed.\n\nSet with `--visibility` / `--read-key` at publish, or `hart visibility <id> <mode>` later.\n\n"
     g = g + "## Ownership (write protection)\n\nOn a free instance, the first write to a new `--owner` claims it. Pass `--owner-key <secret>` (or `HART_OWNER_KEY`) to claim a namespace; then all writes to that owner require the key (else 403). To retrofit a key on an existing open namespace (or rotate a keyed one), use `hart owner-key <owner> <new-key>` (admin or current owner key required). Anonymous (no-owner) artifacts get a random id.\n\n## Memory layer (provenance, search, lineage)\n\nArtifacts can carry provenance so agents can trace, find, and relate their work. At publish: `--agent <name> --run <id> --parent <id> --tags a,b --meta '{...}'`. `hart get` and `hart versions` return this metadata.\n\n- `hart search [query] [--owner --tag --agent --run --limit]` is ranked full-text artifact discovery across title, name, owner, tags, meta, live data, provenance, and the visible text of the latest artifact body. Results include canonical URLs, descriptions, and snippets. Visibility is respected.\n- `hart meta <id> [json]` reads or overwrites an artifact's structured meta JSON.\n- `hart lineage <id>` walks the `parent_id` chain up to 20 hops.\n- `hart diff <id> <v1> <v2>` reports changed/lines_added/lines_removed/size_delta.\n- `hart checkpoint <id>[@v] --name <label>` labels a version; `hart labels <id>` lists them.\n- `hart link <from> <to> --rel derived|depends|related|supersedes` relates two artifacts; `hart related <id>` follows those links.\n\n"
     g = g + "## JSX\n\n`hart publish app.jsx --format jsx` — author React/JSX; the daemon serves a same-origin React+Babel runtime and transpiles in-browser. No build step, no CDN. `React`/`ReactDOM` are globals; render into `#root`.\n\n"
     g = g + "## Deliverables: chrome off, per artifact\n\nThe hart chrome (the badge, `More from <owner>`, `Explore public`, `Copy curl`) is right for a page that IS a hart page. It is wrong for a **deliverable** — a report you publish on a client's behalf, carrying their name, which they may forward. The chrome invites its reader off that document and back to your other work, and if an artifact is ever published `public` by mistake, the chrome is what turns that one-word slip into a browsable index of everyone else's reports. `unlisted` alone is one word from being wrong; removing the invitation is the durable fix.\n\n```sh\nhart publish report.html --owner you --artifact acme-q3 --no-chrome   # publish as a deliverable\nhart chrome you/acme-q3 off                                          # or flip an existing one\nhart chrome you/acme-q3 on                                           # restore\nhart get you/acme-q3            # -> \\\"no_chrome\\\":1\n```\nOpt-in: the default is chrome ON, so nothing already published changes. A **plain republish keeps the setting** — you cannot silently re-attach the chrome to a deliverable by pushing a new version. Pass `--chrome` to deliberately put it back. Custom-domain mappings are chromeless already; this covers the `/a/<id>` URL, which is the one you actually hand to a client.\n\n"
@@ -3529,7 +3549,7 @@ func skill_md(base, authline) (s) {
     s = s + "## Discover what you published\n\n```sh\nhart list --owner <you>          # your artifacts (JSON: id, title, latest, updated)\nhart list --owner <you> --format skills  # compact skill catalog: title, description, keywords, url\nhart get <owner>/<artifact>      # one artifact's metadata + versions (includes description/keywords if present)\nhart search [query] --owner <you> --tag <t> --agent <name> --run <id>  # ranked search over metadata + latest body\nhart lineage <owner>/<artifact>  # walk the parent chain (provenance)\nhart related <owner>/<artifact>  # artifacts linked to/from this one\nhart explore [query]             # public discovery feed across the instance\n```\nOperators of an instance they host can set `HART_ADMIN_TOKEN` and use `hart admin owners` / `hart admin list` to discover **every** owner's artifacts (cross-owner) — the fleet-wide view.\n\n"
     s = s + "## Skill authoring\n\nTo expose an artifact as a skill, add these `<meta>` tags in the `<head>`:\n\n```html\n<meta name=\"title\" content=\"Skill title\">\n<meta name=\"description\" content=\"One-line description\">\n<meta name=\"keywords\" content=\"ops, runbook, agent-skill\">\n```\n\n- `--title` wins over `<meta name=\"title\">`.\n- `--meta '{\"description\":\"...\"}'` wins over `<meta name=\"description\">`; without `--meta`, HTML-derived values update on re-publish.\n- `<meta name=\"keywords\">` becomes a JSON array and is searchable with `hart search --tag`.\n\nThen `hart list --owner <you> --format skills` returns a compact catalog with `title`, `description`, `keywords`, `visibility`, and `url`. Private skills are only described for callers with the read/owner/admin key.\n\n"
     s = s + "## Memory layer\n\nAttach provenance at publish: `--agent <name> --run <id> --parent <id> --tags a,b --meta '{...}'`. Use `hart meta <id> [json]` to annotate, `hart search` to find, `hart diff` to compare versions, `hart checkpoint` to label versions, and `hart link` / `hart related` to relate artifacts.\n\n"
-    s = s + "## Visibility\n\n`--visibility unlisted` (default: public-read, unlisted) · `public` (listed at `/explore`) · `private` (password-gated; agents send `X-Hart-Read-Key` / `HART_READ_KEY`) · `team` (**hart Pro** — read-gated by team membership: any member of the owner reads it via `X-Hart-Member-Key` / after `hart join <owner>`, no shared password; a `reader`-role member reads but can't write). Set at publish (`--visibility --read-key`) or later via `hart visibility <id> <mode>`.\n\n"
+    s = s + "## Visibility\n\n`--visibility unlisted` (default: public-read, unlisted) · `public` (listed at `/explore`) · `private` (password-gated, `--read-key` required or 422; agents send `X-Hart-Read-Key` / `HART_READ_KEY`) · `team` (**hart Pro** — read-gated by team membership: any member of the owner reads it via `X-Hart-Member-Key` / after `hart join <owner>`, no shared password; a `reader`-role member reads but can't write). Set at publish (`--visibility --read-key`) or later via `hart visibility <id> <mode>`.\n\n"
     s = s + "## Custom domains & platform delivery\n\nServe a public artifact on a creator's own domain: `hart domain <you>/<name> shop.example.com` maps `Host -> artifact` and hart serves it chromeless at `/` (add `--emit-traefik` to print a ready Traefik router block; `hart domains` lists, `hart domain-rm <domain>` unmaps, `hart domains --prune` removes orphan/stale mappings). Provisioning stays in your reverse proxy — hart only records + serves the mapping. For self-service `*.hart.intrane.fr` subdomains the daemon enforces `HART_DOMAIN_ALLOW/DENY/PRIVATE_PATTERNS/SUBDOMAIN_OWNER_MATCH/MAX_PER_OWNER/GC_INTERVAL`. Check availability with `POST " + base + "/v1/domain/check?domain=foo.example.com`. A platform backend can also fetch a raw stored body server-side with `hart get <id> --html [--read-key <pw>]` (private needs the read key, no owner/admin token) to re-serve or deliver it as a gated download.\n\n"
     s = s + "## Teams, SSO & Pro\n\nSome features need a **hart Pro** license — run `hart upgrade` for a checkout link (hand the URL to the human; they're emailed a key; then `hart license <key>`, or set `HART_LICENSE_KEY` on the daemon; `hart license status` shows your tier). Pro unlocks higher storage limits, `hart audit` (who changed what), and **teams**.\n\n**Teams** — share an `--owner` namespace with per-member keys: an admin runs `hart team invite <owner> <email>`; each member holds their own key (send it as `HART_MEMBER_KEY` or `--member-key`), and the audit log records who did what. Revoke with `hart team rm`.\n\n**SSO self-onboarding** — a member runs `hart join <owner>`, opens the returned link to sign in, and their agent receives the member key (no key hand-off). hart is a **generic OpenID Connect client**: to enable it, the operator sets on the daemon `HART_OIDC_ISSUER` (your IdP — Auth0/Okta/Keycloak/Google/machin-idp/…), `HART_OIDC_CLIENT_ID`, `HART_OIDC_CLIENT_SECRET` (optional `HART_OIDC_SCOPES`, default `openid email`), and registers `" + base + "/team/callback` as the redirect URI at that IdP. Unset = SSO off (teams still work via member keys).\n\n"
     s = s + "## Workflow caveats from usage\n\n"
