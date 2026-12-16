@@ -60,9 +60,9 @@ contract. A DOM-accurate pass is a later hardening step.)*
 JSON/form envelope), not by `Content-Type`: `application/octet-stream` with an HTML body is
 stored as HTML.
 
-**Full documents are unwrapped.** If you do submit `<!doctype><html><head><body>`, the daemon
+**Full documents are unwrapped.** Only a body that *starts* with `<!doctype` or `<html` (after whitespace/comments) is treated as a document; fragments render exactly as submitted even if a script string contains `<html`/`<body`. If you do submit `<!doctype><html><head><body>`, the daemon
 splits it instead of nesting: head content (meta/style/script) is hoisted into the wrapper head,
-the `<body …>` tag and `<html …>` attributes are kept, and the document `<title>` becomes the
+the `<body …>` tag and `<html …>` attributes are kept, content after `</body>` is appended, any further nested `<html>` stays in the body untouched, and the document `<title>` becomes the
 page title (an explicit `--title` / `meta name=title` still wins; a leading `<title>` in a
 fragment counts too).
 

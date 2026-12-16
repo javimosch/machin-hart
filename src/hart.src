@@ -3290,7 +3290,18 @@ func unwrap_doc(html) (htag, headin, bodyout) {
     hp := index(lc, "<html")
     bp := index(lc, "<body")
     dp := index(lc, "<!doctype")
-    if hp < 0 && bp < 0 && dp < 0 { return }
+    // only a document that really STARTS with <!doctype or <html (after whitespace/comments)
+    // is unwrapped; anything else (fragments, markup inside script strings) renders as-is.
+    lead := lc
+    for 1 == 1 {
+        lead = trim(lead)
+        if has_prefix(lead, "<!--") {
+            ce := index(lead, "-->")
+            if ce < 0 { return }
+            lead = substr(lead, ce + 3, len(lead))
+        } else { break }
+    }
+    if has_prefix(lead, "<!doctype") == false && has_prefix(lead, "<html") == false { return }
     if hp >= 0 {
         he := index(substr(html, hp, len(html)), ">")
         if he >= 0 { htag = substr(html, hp, hp + he + 1) }
@@ -3312,7 +3323,16 @@ func unwrap_doc(html) (htag, headin, bodyout) {
     if bp >= 0 {
         rest = substr(html, bp, len(html))
         be := index(to_lower(rest), "</body>")
-        if be >= 0 { rest = substr(rest, 0, be) }
+        if be >= 0 {
+            tail := substr(rest, be + 7, len(rest))
+            rest = substr(rest, 0, be)
+            te := index(to_lower(tail), "</html>")
+            if te >= 0 { tail = substr(tail, 0, te) + substr(tail, te + 7, len(tail)) }
+            rest = rest + tail
+        } else {
+            te := index(to_lower(rest), "</html>")
+            if te >= 0 { rest = substr(rest, 0, te) + substr(rest, te + 7, len(rest)) }
+        }
         bodyout = rest
         return
     }
@@ -3341,6 +3361,7 @@ func render_page(html, title, data, id, base, read_key, visibility, no_chrome) (
         dtg := regex_groups(html, "<[tT][iI][tT][lL][eE][^>]*>([^<]*)</[tT][iI][tT][lL][eE]>")
         if len(dtg) > 1 { if trim(dtg[1]) != "" { t = trim(dtg[1]) } }
     }
+    t = replace(replace(t, "<", "&lt;"), ">", "&gt;")
     uh, uhead, ub := unwrap_doc(html)
     if uh == "" { uh = "<html lang=\"en\">" }
     if index(to_lower(ub), "<body") != 0 { ub = "<body>" + ub }
@@ -3786,13 +3807,13 @@ func gallery_html(db, owner, q) (page) {
         it := items[i]
         t := it.title
         if t == "" { t = it.name }
-        cards = cards + "<a class=\"card\" href=\"/a/" + it.id + "\"><div class=\"ct\">" + t + "</div><div class=\"cm\">" + it.owner + " / " + it.name + "</div></a>"
+        cards = cards + "<a class=\"card\" href=\"/a/" + it.id + "\"><div class=\"ct\">" + html_escape(t) + "</div><div class=\"cm\">" + html_escape(it.owner) + " / " + html_escape(it.name) + "</div></a>"
         i = i + 1
     }
     if len(items) == 0 { cards = "<p class=\"empty\">Nothing public yet. Publish with <code>--visibility public</code>.</p>" }
-    page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + heading + " · hart</title>"
+    page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + html_escape(heading) + " · hart</title>"
     page = page + "<style>body{margin:0;background:#0e1216;color:#e8edf2;font:15px system-ui}.w{max-width:820px;margin:0 auto;padding:56px 24px 80px}a{color:#3ad0c4;text-decoration:none}.eyebrow{font:12px ui-monospace,monospace;letter-spacing:.2em;text-transform:uppercase;color:#3ad0c4;margin:0 0 12px}h1{font-size:32px;letter-spacing:-.02em;margin:0 0 6px}.sub{color:#8b97a4;margin:0 0 26px}form{margin:0 0 26px}input{width:100%;max-width:360px;background:#151b21;border:1px solid #232c34;border-radius:8px;padding:11px 14px;color:#e8edf2;font:14px system-ui}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.card{display:block;background:#151b21;border:1px solid #232c34;border-radius:12px;padding:18px 20px}.card:hover{border-color:#2f5c58}.ct{font-weight:600;color:#e8edf2;letter-spacing:-.01em}.cm{font:12px ui-monospace,monospace;color:#5c6773;margin-top:5px}.empty{color:#8b97a4}code{font:.9em ui-monospace,monospace;background:#1b232a;border:1px solid #232c34;border-radius:4px;padding:1px 6px}.home{font:12px ui-monospace,monospace;color:#5c6773}@media(max-width:600px){.grid{grid-template-columns:1fr}}</style></head>"
-    page = page + "<body><div class=\"w\"><a class=\"home\" href=\"/\">← hart</a><p class=\"eyebrow\" style=\"margin-top:18px\">" + sub + "</p><h1>" + heading + "</h1>"
+    page = page + "<body><div class=\"w\"><a class=\"home\" href=\"/\">← hart</a><p class=\"eyebrow\" style=\"margin-top:18px\">" + sub + "</p><h1>" + html_escape(heading) + "</h1>"
     page = page + "<form method=\"GET\"><input type=\"search\" name=\"q\" value=\"" + esc_attr(q) + "\" placeholder=\"Search public artifacts…\"></form>"
     page = page + "<div class=\"grid\">" + cards + "</div></div></body></html>"
 }
@@ -3843,7 +3864,7 @@ func guide_md(base, authline) (g) {
     g = g + "No `hart` binary? Every write is just an HTTP POST — you can curl it:\n\n"
     g = g + "```sh\ncurl -X POST '" + base + "/v1/publish?owner=you&artifact=my-page' \\\n  -H 'content-type: text/html' --data-binary @page.html\n\n# or one JSON call — any publish param may be a JSON field:\ncurl -X POST '" + base + "/v1/publish' -H 'content-type: application/json' \\\n  -d '{\"owner\":\"you\",\"artifact\":\"my-page\",\"html\":\"<!doctype html>...\"}'\n\n# or a form body — html carries the page, other fields behave like query params:\ncurl -X POST '" + base + "/v1/publish' --data-urlencode owner=you --data-urlencode artifact=my-page \\\n  --data-urlencode csp_mode=custom --data-urlencode 'csp_policy=default-src 'none'' \\\n  --data-urlencode html@page.html\n```\n\nThe body must be the page itself (raw HTML containing `<`, a JSON envelope, or a urlencoded form with an `html`/`content`/`body` field). Bodies that are neither — bare params, `{}` — are rejected 422. `format=jsx` payloads and `force=1` are exempt.\n\n**Params are strict:** an unknown param name (e.g. `visibilty`) or an invalid `visibility` / `csp_mode` / `format` value is `400` (`code` `unknown_param` / `invalid_param`, naming the param and the accepted set) and nothing is stored. Accepted: `owner artifact id title format visibility read_key csp_mode csp_policy agent run parent tags meta fresh unguessable force live no_chrome dry_run`. `dry_run=1` (query, JSON field or form field; aliases `dry`, `dry-run`) lints and returns `{dry_run:true,would_block,lint}` without storing.\n\n"
     g = g + "## Self-host in 30s\n\n```sh\ngit clone https://github.com/javimosch/machin-hart && cd machin-hart\n./runtime/fetch.sh          # seed the JSX runtime (react/babel)\n./build.sh                  # needs `machin` on PATH -> ./hart\n./hart serve 8799 &         # free/open by default\n```\nFor a private instance set `HART_TOKEN=<secret>` (gates publishing and management, not reading by link; details in /byok.md); expose publicly behind any reverse proxy and set `HART_PUBLIC=https://your.domain`.\n\n"
-    g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing. Warn-only rules: `external-img` (an external `<img src>` can never load under `img-src data: blob:`), `external-css`, `external-import`, `external-asset`, `unclosed-tag` (unbalanced markup). The body is detected by content, not `Content-Type`. A full `<!doctype><html>` document is unwrapped (head hoisted, its `<title>` becomes the page title) instead of nested. Errors are JSON everywhere (413 names `limit_bytes`); `GET /v1/artifacts/<id>` includes `visibility` and `has_read_key`.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
+    g = g + "## The publish contract (important)\n\nhart hosts **self-contained** pages — inline ALL CSS/JS, embed images/fonts as `data:` URIs. The daemon wraps your body in a doctype skeleton and serves it under a strict CSP: **no external scripts/styles/fonts, no network** (`fetch`/XHR/WebSocket are blocked). A publish-time linter rejects external refs + network calls (HTTP 422) unless you pass `--force`. Use `--dry-run` to lint without storing. Warn-only rules: `external-img` (an external `<img src>` can never load under `img-src data: blob:`), `external-css`, `external-import`, `external-asset`, `unclosed-tag` (unbalanced markup). The body is detected by content, not `Content-Type`. A body that STARTS with `<!doctype`/`<html` is unwrapped; fragments are untouched (head hoisted, its `<title>` becomes the page title) instead of nested. Errors are JSON everywhere (413 names `limit_bytes`); `GET /v1/artifacts/<id>` includes `visibility` and `has_read_key`.\n\n**Landing pages / sales funnels** that legitimately need Stripe, analytics, web fonts, or YouTube/Loom embeds: publish with `--csp-mode landing` (relaxes the CSP to allow those sources and skips the self-contained linter for that artifact), or `--csp-mode custom --csp-policy '<CSP>'` to serve an exact policy you supply. Default stays `strict` (the full lockdown).\n\n"
     g = g + "## Versioning\n\nRe-publishing the same `--owner/--artifact` appends a version; `latest` tracks newest, old versions are immutably pinned.\n- `" + base + "/a/<owner>/<artifact>` or `/latest` -> newest\n- `.../v<n>` -> a pinned version\n- `hart rollback <id> <v>` re-points latest (non-destructive)\n\n"
     g = g + "## Template + data (update without re-uploading)\n\nPublish a template once, then push just the data — it re-renders. Two mechanisms:\n- `{{key}}` placeholders in the markup\n- `window.HART_DATA` — a JS global your script/JSX reads\n\n```sh\nhart publish chart.html --owner you --artifact sales\nhart data you/sales '{\"points\":[3,1,4,1,5]}'   # re-renders, same URL\n```\n\n**`POST /v1/data` (curl, no binary)** — `curl -X POST \"" + base + "/v1/data?owner=you&artifact=sales\" -H 'content-type: application/json' --data-binary '{\"points\":[3,1,4,1,5]}'` (add `-H 'authorization: Bearer $HART_TOKEN'` / `-H 'x-hart-owner-key: ...'` on locked instances; or `?id=you/sales`). The body must be valid JSON, top-level object or array — otherwise **422 `invalid_json`** and nothing is stored. Success: `{\"ok\":true,\"id\":...,\"data_bytes\":N,\"url\":...}`; unknown artifact 404.\n\n**Safety:** `{{key}}` values are HTML-escaped by default; use `{{{key}}}` only to deliberately inject trusted raw HTML. `window.HART_DATA` is serialized `</script>`-safe (`<`, `>`, `&`, U+2028/9 become `\\uXXXX` escapes — same JSON when parsed). **Data and versions:** the newest version tracks data pushes; publishing a new version snapshots the data it ships with, and older pinned `/v<n>` keep the data they had (data pushes never change them; after a rollback, `latest` serves that older version's own frozen data). `{{key}}` also escapes space, `=` and backtick, but URL attributes like `href=\"{{u}}\"` are not sanitized. `/data.json` is always the live data of the artifact.\n\n"
     g = g + "## Visibility\n\n- **unlisted** (default) — public read, not listed\n- **public** — public read + listed at `/explore` and `/o/<owner>` (`hart explore [q]`)\n- **private** — gated read: browsers get an unlock page (password -> signed cookie); agents send `X-Hart-Read-Key` (`HART_READ_KEY`). **Requires `--read-key`**: a private publish without one is refused (422 `private_requires_read_key`).\n- **team** (hart Pro) — gated read by **team membership**, not a password: any member of the owner reads it with their `X-Hart-Member-Key` (from `hart team invite` / `hart join <owner>`). No shared secret. Owner-key/admin always read (also the failsafe if the license lapses). Add members with `hart team invite <owner> <email> --role reader|writer` — a `reader` can read team artifacts but never write. Group harts within a team with `--tag`, and list them with `hart list --owner <owner> --visibility team`. In a browser, a member visits the artifact and clicks **Sign in with your team** (OIDC via `/team/signin`) to get a read-scoped session cookie — no header needed.\n\nSet with `--visibility` / `--read-key` at publish, or `hart visibility <id> <mode>` later.\n\n"

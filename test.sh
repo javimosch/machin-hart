@@ -974,6 +974,24 @@ R=$(curl -s -H 'X-Hart-Read-Key: pw' "$HART_URL/v1/artifacts/lint40/priv2")
 has "private artifact GET reports visibility private" "$R" '"visibility":"private"'
 has "private artifact GET reports has_read_key true" "$R" '"has_read_key":true'
 
+# unwrap gating + title escaping (#40 review)
+pl '?owner=lint40&artifact=h1' '<h1>Keep</h1><script>document.write("<html><body>x")</script>' >/dev/null
+PG=$(curl -s "$HART_URL/a/lint40/h1")
+has "fragment with <html in script keeps h1" "$PG" '<h1>Keep</h1><script>document.write('
+pl '?owner=lint40&artifact=h2' '<div>hello</div><script>var s="<body"; x</script><p>tail</p>' >/dev/null
+PG=$(curl -s "$HART_URL/a/lint40/h2")
+has "fragment with <body in script keeps div" "$PG" '<div>hello</div><script>var s="<body"; x</script><p>tail</p>'
+pl '?owner=lint40&artifact=h3' '<!doctype html><html><head></head><body><p>a</p></body></html><script>var tailjs=1</script>' >/dev/null
+has "content after </body> kept" "$(curl -s "$HART_URL/a/lint40/h3")" '<script>var tailjs=1</script>'
+pl '?owner=lint40&artifact=h4' '<!-- c --><!doctype html><html><body><p>cm</p></body></html>' >/dev/null
+PG=$(curl -s "$HART_URL/a/lint40/h4")
+eq "leading comment doc unwrapped" "$(printf '%s' "$PG" | grep -io '<!doctype' | wc -l | tr -d ' ')" "1"
+pl '?owner=lint40&artifact=ttl&visibility=public&title=Official:%20security%20%22q%22%20%26%20%3Ez%20%3Cb%3E' '<p>x</p>' >/dev/null
+for U in /explore /o/lint40; do
+  GP=$(curl -s "$HART_URL$U")
+  has "$U escapes title" "$GP" 'Official: security &quot;q&quot; &amp; &gt;z &lt;b&gt;'
+done
+
 echo
 echo "== $((PASS+FAIL)) checks: $PASS passed, $FAIL failed =="
 [ "$FAIL" -eq 0 ]
