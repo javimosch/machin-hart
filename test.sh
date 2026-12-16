@@ -822,6 +822,45 @@ eq "list --visibility team excludes non-team" "$(./hart list --owner alice --vis
 # browser SSO sign-in endpoint (#33 slice 2): gracefully reports when SSO isn't configured
 has "/team/signin reports SSO not configured" "$(curl -s "$HART_URL/team/signin?owner=alice")" "SSO is not configured"
 
+echo "== strict publish params (#43) =="
+PB='<h1>strict43</h1>'
+sp() { curl -s -w '\n%{http_code}' -X POST "$HART_URL/v1/publish$1" -H 'content-type: text/html' --data-binary "$PB"; }
+R=$(sp "?owner=strict&artifact=typo&visibility=privte")
+eq "visibility typo -> 400" "$(echo "$R" | tail -1)" "400"
+has "visibility typo names param + accepted" "$R" '"param":"visibility"'
+has "visibility typo lists accepted values" "$R" '"accepted":["unlisted","public","private","team"]'
+eq "visibility typo stores nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/typo")" "404"
+eq "visibility=banana -> 400" "$(sp '?owner=strict&artifact=typo&visibility=banana' | tail -1)" "400"
+R=$(sp "?owner=strict&artifact=misspell&visibilty=private&read_key=pw")
+eq "misspelled param name -> 400" "$(echo "$R" | tail -1)" "400"
+has "misspelled param named in error" "$R" '"unknown":["visibilty"]'
+has "unknown-param error lists accepted" "$R" '"accepted":["owner"'
+eq "misspelled param stores nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/misspell")" "404"
+eq "invalid csp_mode -> 400" "$(sp '?owner=strict&artifact=cm&csp_mode=loose' | tail -1)" "400"
+eq "invalid format -> 400" "$(sp '?owner=strict&artifact=fm&format=pdf' | tail -1)" "400"
+eq "valid visibility=public still ok" "$(sp '?owner=strict&artifact=okpub&visibility=public' | tail -1)" "200"
+eq "valid csp_mode=strict + format=html ok" "$(sp '?owner=strict&artifact=okcm&csp_mode=strict&format=html&fresh=60&live=1&no_chrome=0&unguessable=0' | tail -1)" "200"
+R=$(curl -s -w '\n%{http_code}' -X POST "$HART_URL/v1/publish" -H 'content-type: application/json' -d '{"owner":"strict","artifact":"jtypo","visibilty":"private","html":"<p>x</p>"}')
+eq "JSON envelope unknown key -> 400" "$(echo "$R" | tail -1)" "400"
+has "JSON envelope unknown key named" "$R" '"unknown":["visibilty"]'
+eq "JSON envelope bad visibility -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish" -H 'content-type: application/json' -d '{"owner":"strict","artifact":"jv","visibility":"nope","html":"<p>x</p>"}')" "400"
+eq "JSON envelope html containing braces/quotes ok" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish" -H 'content-type: application/json' -d '{"owner":"strict","artifact":"jok","html":"<script>var a={\"zzz\":1,\"b\":[1,2]}</script>"}')" "200"
+eq "form body unknown field -> 400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish" --data-urlencode owner=strict --data-urlencode artifact=fx --data-urlencode visibilty=private --data-urlencode 'html=<p>x</p>')" "400"
+eq "form body valid still ok" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/publish" --data-urlencode owner=strict --data-urlencode artifact=fok --data-urlencode visibility=public --data-urlencode 'html=<p>x</p>')" "200"
+for d in dry_run=1 dry-run=1 dry=1 dry_run=true; do
+  R=$(sp "?owner=strict&artifact=dry1&$d")
+  has "?$d reports dry_run" "$R" '"dry_run":true'
+done
+eq "?dry_run=1 stores nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/dry1")" "404"
+R=$(curl -s -X POST "$HART_URL/v1/publish" -H 'content-type: application/json' -d '{"owner":"strict","artifact":"dry2","dry_run":true,"html":"<p>x</p>"}')
+has "JSON dry_run:true reports dry_run" "$R" '"dry_run":true'
+eq "JSON dry_run stores nothing" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/dry2")" "404"
+eq "dry_run=maybe -> 400" "$(sp '?owner=strict&artifact=dry3&dry_run=maybe' | tail -1)" "400"
+eq "dry_run=0 publishes normally" "$(sp '?owner=strict&artifact=dry4&dry_run=0' | tail -1)" "200"
+eq "CLI --dry-run stores nothing" "$(./hart publish "$P" --owner strict --artifact dry5 --dry-run | jget dry_run)" "True"
+eq "CLI dry-run artifact absent" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/strict/dry5")" "404"
+eq "CLI full-flag publish still ok" "$(./hart publish "$P" --owner strict --artifact clifull --title T --format html --visibility public --fresh 1h --agent a --run r --tags x,y --meta '{"k":1}' --csp-mode strict --unguessable --live --no-chrome | jget ok)" "True"
+
 echo
 echo "== $((PASS+FAIL)) checks: $PASS passed, $FAIL failed =="
 [ "$FAIL" -eq 0 ]

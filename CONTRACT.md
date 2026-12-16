@@ -48,11 +48,28 @@ the default-deny CSP + no API cookies on the artifact path keep the blast radius
 
 **Errors block publish** (HTTP 422) — inline the offending resource, or pass `--force` to publish
 anyway (escape hatch; the page's external refs will simply fail under CSP). Warnings never block.
-`hart publish --dry-run` returns `{would_block, lint}` and stores nothing, so an agent can
+`hart publish --dry-run` (API: `dry_run=1`) returns `{would_block, lint}` and stores nothing, so an agent can
 self-correct before shipping.
 
 *(The linter is a cheap substring scan — good enough to catch the common cases and teach the
 contract. A DOM-accurate pass is a later hardening step.)*
+
+## Strict parameters (`POST /v1/publish`)
+
+Publish never silently coerces or ignores a parameter — a typo on the privacy control must not
+downgrade to public-by-URL. Failures are `400` with a structured body and **nothing is stored**:
+
+- **Unknown param** (query string, JSON envelope key, or form field) →
+  `{"ok":false,"code":"unknown_param","unknown":["visibilty"],"accepted":[…]}`.
+- **Invalid enum value** → `{"ok":false,"code":"invalid_param","param":"visibility","value":"privte","accepted":[…]}`.
+  Enums: `visibility` = `unlisted|public|private|team`, `csp_mode` = `strict|landing|custom`,
+  `format` = `html|jsx` (an empty value means the default).
+- **Accepted params:** `owner artifact id title format visibility read_key csp_mode csp_policy agent
+  run parent tags meta fresh unguessable force live no_chrome dry_run` (`dry` / `dry-run` are aliases
+  of `dry_run`). JSON/form bodies additionally take `html` (or `content` / `body`) for the page.
+- **`dry_run`** (`1`/`true`; also `?dry=1`, `?dry-run=1`, JSON `{"dry_run":true}`) lints and returns
+  `{ok, dry_run:true, would_block, bytes, lint}` without storing anything. Any other value than
+  `0|1|true|false` is `400`.
 
 ## Versioning
 
