@@ -113,7 +113,12 @@ eq "private w/o key: publish refused 422" "$PK" "422"
 has "private w/o key: structured error code" "$(cat "$TMP/pk.out")" "private_requires_read_key"
 eq "private w/o key: nothing served" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/acme/nokey")" "404"
 eq "private w/o key: not searchable" "$(curl -s "$HART_URL/v1/search?q=nokeyprobe42" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')" "0"
-eq "visibility: private w/o key refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/visibility?id=acme/pub2&visibility=private")" "404"
+printf '<h1>v</h1>' > "$TMP/v42.html"; ./hart publish "$TMP/v42.html" --owner acme --artifact v42 >/dev/null
+eq "visibility: private w/o key refused 422" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/visibility?id=acme/v42&visibility=private")" "422"
+eq "visibility: read_key + clear_read_key refused 422" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HART_URL/v1/visibility?id=acme/v42&visibility=private&read_key=x&clear_read_key=1")" "422"
+sqlite3 "$HART_DB" "INSERT INTO artifacts(id,owner,name,title,latest,visibility,read_key_hash,created,updated) VALUES('acme/legacy42','acme','legacy42','t',1,'private','',1,1); INSERT INTO versions(artifact_id,version,title,format,html,hash,created) VALUES('acme/legacy42',1,'t','html','<p>legacyprobe42</p>','h',1)"
+eq "legacy keyless private: 401" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/acme/legacy42")" "401"
+eq "legacy keyless private: not in search" "$(curl -s "$HART_URL/v1/search?q=legacyprobe42" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')" "0"
 has "public artifact listed in explore" "$(./hart explore)" "acme/pub"
 
 echo "== server-side read-key fetch (#16 slice 3) =="

@@ -3330,7 +3330,7 @@ func h_visibility(req) (res) {
     if vis != "" { fin_vis = vis }
     fin_has_key := 0
     if ars[0].read_key_hash != "" || rk != "" { fin_has_key = 1 }
-    if query(req, "clear_read_key") == "1" && rk == "" { fin_has_key = 0 }
+    if query(req, "clear_read_key") == "1" { fin_has_key = 0 }
     if fin_vis == "private" && fin_has_key == 0 { sqlite_close(db); return response("422 Unprocessable Entity", "application/json", "{\"ok\":false,\"error\":\"visibility=private requires a read key (--read-key <password>); nothing changed.\",\"code\":\"private_requires_read_key\"}") }
     if vis != "" { sqlite_exec(db, "UPDATE artifacts SET visibility = ? WHERE id = ?", []string{vis, id}) }
     if rk != "" { sqlite_exec(db, "UPDATE artifacts SET read_key_hash = ? WHERE id = ?", []string{to_hex(sha256_bytes(bytes(rk))), id}) }
