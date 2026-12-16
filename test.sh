@@ -992,6 +992,18 @@ for U in /explore /o/lint40; do
   has "$U escapes title" "$GP" 'Official: security &quot;q&quot; &amp; &gt;z &lt;b&gt;'
 done
 
+# unwrap is content-preserving (#40 re-review)
+pl '?owner=lint40&artifact=j1' '<!doctype html><html><head></head><body><script>var x="</body>";</script><p>REST</p></body></html>' >/dev/null
+has "</body> in JS string kept" "$(curl -s "$HART_URL/a/lint40/j1")" '<script>var x="</body>";</script><p>REST</p>'
+pl '?owner=lint40&artifact=j2' '<!doctype html><html><head></head><body><script>var a="<body>"</script><p>R2</p></body></html>' >/dev/null
+has "<body> in JS string kept" "$(curl -s "$HART_URL/a/lint40/j2")" '<script>var a="<body>"</script><p>R2</p>'
+pl '?owner=lint40&artifact=j3' '<!doctype html><html><head></head><body><p>one</p></body><body><p>two</p></body></html>' >/dev/null
+PG=$(curl -s "$HART_URL/a/lint40/j3")
+has "two bodies: first kept" "$PG" '<p>one</p>'
+has "two bodies: second kept" "$PG" '<p>two</p>'
+pl '?owner=lint40&artifact=j4' '<!doctype html><html><head></head><body><p>a</p></body></html><script>var z="</html>"</script>' >/dev/null
+has "content after </body></html> kept" "$(curl -s "$HART_URL/a/lint40/j4")" '<script>var z="</html>"</script>'
+
 echo
 echo "== $((PASS+FAIL)) checks: $PASS passed, $FAIL failed =="
 [ "$FAIL" -eq 0 ]

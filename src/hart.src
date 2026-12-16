@@ -3318,36 +3318,43 @@ func unwrap_doc(html) (htag, headin, bodyout) {
     t0 := index(hl, "<title")
     t1 := index(hl, "</title>")
     if t0 >= 0 && t1 > t0 { headin = substr(headin, 0, t0) + substr(headin, t1 + 8, len(headin)) }
-    // body
-    rest := html
-    if bp >= 0 {
-        rest = substr(html, bp, len(html))
-        be := index(to_lower(rest), "</body>")
-        if be >= 0 {
-            tail := substr(rest, be + 7, len(rest))
-            rest = substr(rest, 0, be)
-            te := index(to_lower(tail), "</html>")
-            if te >= 0 { tail = substr(tail, 0, te) + substr(tail, te + 7, len(tail)) }
-            rest = rest + tail
-        } else {
-            te := index(to_lower(rest), "</html>")
-            if te >= 0 { rest = substr(rest, 0, te) + substr(rest, te + 7, len(rest)) }
+    // body — conservative: unwrap only when it is provably safe, else serve untouched.
+    // Needs exactly one <body, at most one </body>, and no <script before the body tag (so no
+    // wrapper tag can hide inside a script string). Everything inside is kept byte-for-byte.
+    safe := 1
+    if bp < 0 { safe = 0 }
+    if len(split(lc, "<body")) != 2 { safe = 0 }
+    if len(split(lc, "</body>")) > 2 { safe = 0 }
+    if safe == 1 { if index(substr(lc, 0, bp), "<script") >= 0 { safe = 0 } }
+    if safe == 0 { htag = ""; headin = ""; bodyout = html; return }
+    rest := substr(html, bp, len(html))
+    be := index(to_lower(rest), "</body>")
+    if be >= 0 {
+        tail := substr(rest, be + 7, len(rest))
+        rest = substr(rest, 0, be)
+        tt := trim(tail)
+        if has_suffix(to_lower(tt), "</html>") {
+            tl := to_lower(tail)
+            k := len(tl) - 7
+            for k >= 0 {
+                if substr(tl, k, k + 7) == "</html>" { break }
+                k = k - 1
+            }
+            if k >= 0 { tail = substr(tail, 0, k) + substr(tail, k + 7, len(tail)) }
         }
-        bodyout = rest
-        return
-    }
-    // no <body>: everything after </head> (or after the html open tag / doctype)
-    start := 0
-    if p1 >= 0 { start = p1 + 7 } else {
-        if hp >= 0 { start = hp + len(htag) } else {
-            dp2 := index(substr(html, dp, len(html)), ">")
-            if dp2 >= 0 { start = dp + dp2 + 1 }
+        rest = rest + tail
+    } else {
+        tl := to_lower(trim(rest))
+        if has_suffix(tl, "</html>") {
+            k := len(rest) - 1
+            for k >= 0 {
+                if substr(to_lower(rest), k, k + 7) == "</html>" { break }
+                k = k - 1
+            }
+            if k >= 0 { rest = substr(rest, 0, k) + substr(rest, k + 7, len(rest)) }
         }
     }
-    rest = substr(html, start, len(html))
-    re := index(to_lower(rest), "</html>")
-    if re >= 0 { rest = substr(rest, 0, re) }
-    bodyout = "<body>" + rest
+    bodyout = rest
 }
 
 func render_page(html, title, data, id, base, read_key, visibility, no_chrome) (page) {
