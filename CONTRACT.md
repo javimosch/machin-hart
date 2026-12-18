@@ -146,6 +146,12 @@ A **private** artifact requires a read key: a browser is shown a password **unlo
 closed: only the admin token / owner key can read them, and they never appear in search.)
 Reads are otherwise always public (unlisted ≠ secret — the URL is just not advertised).
 
+**Discovery is not reading.** `/v1/search`, `/v1/artifacts`, `/v1/skills/<owner>` and `/v1/stale`
+return only `public` artifacts unless the request proves more: the owner key (that owner's
+everything), a team member key, a read key (search: what it unlocks), or the admin token. An owner
+that never set a key can be enumerated only by the admin. The owner key and admin token can also
+download the stored body (`/v1/artifacts/<id>/html`) of a private artifact.
+
 ## Ownership
 
 The first write to a new `--owner` claims the namespace. Pass `--owner-key <secret>` (header
