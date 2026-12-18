@@ -150,6 +150,26 @@ CUS="$TMP/custo.html"; printf '<h1>hi</h1>' > "$CUS"
 has "custom: served CSP is the verbatim policy" "$(curl -sD - -o /dev/null "$HART_URL/a/acme/custo")" "img-src https://cdn.example.com"
 has "strict artifact keeps default-src 'none'" "$(curl -sD - -o /dev/null "$HART_URL/a/acme/page")" "default-src 'none'"
 
+echo "== discovery: a link is not a listing (#45) =="
+D="$TMP/disc.html"; printf '<h1>discoveryxyzzy</h1>' > "$D"
+./hart publish "$D" --owner disc --artifact hidden --owner-key dkey >/dev/null
+./hart publish "$D" --owner disc --artifact shown --owner-key dkey --visibility public --force >/dev/null
+./hart publish "$D" --owner disc --artifact locked --owner-key dkey --visibility private --read-key lk >/dev/null
+DH="x-hart-owner-key: dkey"
+for url in "v1/search?q=discoveryxyzzy" "v1/search?owner=disc" "v1/artifacts?owner=disc" "v1/skills/disc" "v1/stale?owner=disc&older_than=0"; do
+  A=$(curl -s "$HART_URL/$url")
+  case "$A" in *disc/hidden*|*'"hidden"'*|*disc/locked*|*'"locked"'*) bad "anonymous $url leaks a non-public artifact";; *) ok "anonymous $url hides non-public artifacts";; esac
+done
+for url in "v1/search?q=discoveryxyzzy" "v1/artifacts?owner=disc" "v1/skills/disc"; do
+  has "owner key sees unlisted via $url" "$(curl -s -H "$DH" "$HART_URL/$url")" 'hidden'
+  has "admin sees unlisted via $url" "$(curl -s -H "$ADMH" "$HART_URL/$url")" 'hidden'
+done
+has "anonymous search still finds public" "$(curl -s "$HART_URL/v1/search?q=discoveryxyzzy")" 'disc/shown'
+has "wrong owner key sees no unlisted" "$(curl -s -H 'x-hart-owner-key: nope' "$HART_URL/v1/search?q=discoveryxyzzy")" '"count":1'
+has "owner key downloads own private body" "$(curl -s -H "$DH" "$HART_URL/v1/artifacts/disc/locked/html")" 'discoveryxyzzy'
+has "admin downloads private body" "$(curl -s -H "$ADMH" "$HART_URL/v1/artifacts/disc/locked/html")" 'discoveryxyzzy'
+eq "anonymous cannot download private body" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/v1/artifacts/disc/locked/html")" "401"
+
 echo "== visibility + gated read =="
 ./hart publish "$P" --owner acme --artifact secret --visibility private --read-key pw >/dev/null
 eq "private: no key -> 401 unlock" "$(curl -s -o /dev/null -w '%{http_code}' "$HART_URL/a/acme/secret")" "401"

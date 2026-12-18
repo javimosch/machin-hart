@@ -199,7 +199,7 @@ key, no owner/admin token) to re-serve it or deliver a gated download.
 
 ## Visibility & discovery
 
-- **unlisted** *(default)* — public read, not listed anywhere
+- **unlisted** *(default)* — public read, not listed anywhere (search, `list`, `stale` and the skill catalog show it only to the owner key or admin token)
 - **public** — public read + listed/searchable at **`/explore`** (global) and **`/o/<owner>`**
   (per-owner); `hart explore [query]` is the JSON feed
 - **private** — **gated read**: browsers get a password **unlock page** (→ signed cookie); agents
